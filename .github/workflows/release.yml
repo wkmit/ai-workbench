@@ -128,7 +128,7 @@ jobs:
       - name: Build Electron app and macOS installer
         run: |
           pnpm --filter @ai-workbench/desktop exec electron-vite build
-          pnpm --filter @ai-workbench/desktop exec electron-builder --mac dmg zip --${{ matrix.arch }} --publish never --config.mac.channel=${{ matrix.channel }}
+          pnpm --filter @ai-workbench/desktop exec electron-builder --mac dmg zip --${{ matrix.arch }} --publish never --config.publish.channel=${{ matrix.channel }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 

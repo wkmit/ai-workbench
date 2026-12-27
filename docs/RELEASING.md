@@ -44,8 +44,8 @@ Windows 的 PyInstaller sidecar 和 Electron 安装包在 Windows 上原生构�
 electron-builder 的 `publish` 配置使用 GitHub provider：`wkmit/ai-workbench`。构建时会随安装包生成更新清单，并由发布作业上传到同一个 Release。
 
 - Windows：`latest.yml` 描述 NSIS 安装包，blockmap 用于差分下载。
-- macOS Apple Silicon：`electron-builder --config.mac.channel=arm64` 写入 `arm64-mac.yml`，应用内 `app-update.yml` 同步记录通道。
-- macOS Intel：`electron-builder --config.mac.channel=x64` 写入 `x64-mac.yml`。
+- macOS Apple Silicon：`electron-builder --config.publish.channel=arm64` 写入 `arm64-mac.yml`，应用内 `app-update.yml` 同步记录通道。
+- macOS Intel：`electron-builder --config.publish.channel=x64` 写入 `x64-mac.yml`。
 - macOS 使用 `.zip` 做应用内更新，`.dmg` 用于首次安装；不要只上传 DMG 而漏掉 ZIP 和清单。
 - 两个 macOS 架构分开构建、分开写不同通道清单，避免并行 job 相互覆盖同一个 `latest-mac.yml`。
 
