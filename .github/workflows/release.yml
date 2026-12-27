@@ -31,11 +31,22 @@ jobs:
           cache: pip
           cache-dependency-path: apps/desktop/python_backend/requirements-build.txt
 
+      - name: Cache offline embedding model
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/python_backend/models
+          key: bge-small-zh-v1.5-onnx-v1
+
       - name: Install Node dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Install Python sidecar build dependencies
         run: python -m pip install -r apps/desktop/python_backend/requirements-build.txt
+
+      - name: Download and verify offline embedding model
+        run: python apps/desktop/python_backend/prepare_models.py
+        env:
+          HF_HUB_DISABLE_SYMLINKS_WARNING: '1'
 
       - name: Build PyInstaller sidecar
         run: pnpm --filter @ai-workbench/desktop build:sidecar
@@ -91,11 +102,22 @@ jobs:
           cache: pip
           cache-dependency-path: apps/desktop/python_backend/requirements-build.txt
 
+      - name: Cache offline embedding model
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/python_backend/models
+          key: bge-small-zh-v1.5-onnx-v1
+
       - name: Install Node dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Install Python sidecar build dependencies
         run: python -m pip install -r apps/desktop/python_backend/requirements-build.txt
+
+      - name: Download and verify offline embedding model
+        run: python apps/desktop/python_backend/prepare_models.py
+        env:
+          HF_HUB_DISABLE_SYMLINKS_WARNING: '1'
 
       - name: Build PyInstaller sidecar
         run: pnpm --filter @ai-workbench/desktop build:sidecar
