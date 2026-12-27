@@ -3538,6 +3538,16 @@ AGENT_CANCEL_EVENTS = {}
 
 
 def main() -> None:
+    # Frozen Windows executables can default a redirected stdout/stdin to the
+    # OEM code page (GBK here). The JSON Lines protocol is always UTF-8 and
+    # project content may contain characters such as arrows outside GBK.
+    for stream, errors in ((sys.stdin, "replace"), (sys.stdout, "backslashreplace"), (sys.stderr, "backslashreplace")):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors=errors)
+            except (ValueError, OSError):
+                pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
     args = parser.parse_args()
