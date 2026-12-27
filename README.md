@@ -19,6 +19,10 @@
 
 > 截图使用演示工作区的测试数据；工作区本地路径已做模糊处理。
 
+## 参与贡献
+
+本项目公开接受 Issue 与 Pull Request。出于发布与升级链路的安全，`main` 分支仅允许仓库所有者 `@wkmit` 直接推送；其他贡献者请 Fork 后在独立分支开发，并提交 Pull Request，至少获得 1 个批准且解决全部审查对话后才能合并。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 ## 下载与安装
 
 Windows、macOS 安装包统一发布在 [GitHub Releases](https://github.com/wkmit/ai-workbench/releases/latest)。
