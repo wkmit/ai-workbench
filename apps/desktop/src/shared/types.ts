@@ -911,6 +911,31 @@ export interface AppInfo {
   arch: string
 }
 
+export type AppUpdateStatus =
+  | 'development'
+  | 'checking'
+  | 'upToDate'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error'
+
+export interface AppUpdateResult {
+  status: AppUpdateStatus
+  message: string
+  version?: string
+}
+
+export interface AppUpdateEvent {
+  status: 'checking' | 'upToDate' | 'available' | 'downloading' | 'downloaded' | 'error'
+  message?: string
+  version?: string
+  percent?: number
+  transferred?: number
+  total?: number
+}
+
 export interface ProjectEnvironment {
   id: string
   projectId: string

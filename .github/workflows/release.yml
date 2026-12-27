@@ -1,0 +1,152 @@
+name: Build desktop installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    name: Windows x64 installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: apps/desktop/python_backend/requirements-build.txt
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Python sidecar build dependencies
+        run: python -m pip install -r apps/desktop/python_backend/requirements-build.txt
+
+      - name: Build PyInstaller sidecar
+        run: pnpm --filter @ai-workbench/desktop build:sidecar
+        env:
+          WORKBENCH_PYTHON: python
+          PYTHONIOENCODING: utf-8
+
+      - name: Build Electron renderer and NSIS installer
+        run: |
+          pnpm --filter @ai-workbench/desktop exec electron-vite build
+          pnpm --filter @ai-workbench/desktop exec electron-builder --win nsis --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Keep Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.exe.blockmap
+            apps/desktop/release/latest.yml
+
+  macos:
+    name: macOS ${{ matrix.arch }} installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+            channel: x64
+          - runner: macos-latest
+            arch: arm64
+            channel: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: apps/desktop/python_backend/requirements-build.txt
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Python sidecar build dependencies
+        run: python -m pip install -r apps/desktop/python_backend/requirements-build.txt
+
+      - name: Build PyInstaller sidecar
+        run: pnpm --filter @ai-workbench/desktop build:sidecar
+        env:
+          WORKBENCH_PYTHON: python
+          PYTHONIOENCODING: utf-8
+
+      - name: Build Electron app and macOS installer
+        run: |
+          pnpm --filter @ai-workbench/desktop exec electron-vite build
+          pnpm --filter @ai-workbench/desktop exec electron-builder --mac dmg zip --${{ matrix.arch }} --publish never --config.mac.channel=${{ matrix.channel }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Keep macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.dmg.blockmap
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.zip.blockmap
+            apps/desktop/release/${{ matrix.channel }}-mac.yml
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - windows-x64
+      - macos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release and upload installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "AI 工作台 ${tag#v}" \
+              --generate-notes
+          fi

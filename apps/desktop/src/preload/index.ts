@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppInfo,
+  AppUpdateEvent,
+  AppUpdateResult,
   AgentMode,
   AgentStreamEvent,
   AgentContextSelection,
@@ -84,7 +86,14 @@ const api = {
   },
   app: {
     info: (): Promise<AppInfo> => ipcRenderer.invoke('app:info'),
-    checkUpdate: (): Promise<{ status: string; message: string; version?: string }> => ipcRenderer.invoke('app:checkUpdate')
+    checkUpdate: (): Promise<AppUpdateResult> => ipcRenderer.invoke('app:checkUpdate'),
+    downloadUpdate: (): Promise<AppUpdateResult> => ipcRenderer.invoke('app:downloadUpdate'),
+    installUpdate: (): Promise<AppUpdateResult> => ipcRenderer.invoke('app:installUpdate'),
+    onUpdateEvent: (listener: (event: AppUpdateEvent) => void): (() => void) => {
+      const wrapped = (_event: unknown, payload: AppUpdateEvent): void => listener(payload)
+      ipcRenderer.on('app:update-event', wrapped)
+      return () => ipcRenderer.removeListener('app:update-event', wrapped)
+    }
   },
   search: {
     global: (query: string): Promise<GlobalSearchResult> => ipcRenderer.invoke('search:global', query)

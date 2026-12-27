@@ -1,17 +1,23 @@
 {
   "name": "@ai-workbench/desktop",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "private": true,
   "description": "Local-first AI project workbench",
   "author": "AI Workbench",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wkmit/ai-workbench.git"
+  },
   "main": "out/main/index.js",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "electron-vite build",
+    "build:sidecar": "node scripts/build-sidecar.mjs",
     "build:sidecar:win": "node scripts/build-sidecar-win.mjs",
     "preview": "electron-vite preview",
-    "dist:win": "pnpm build:sidecar:win && electron-vite build && electron-builder --win nsis --x64",
-    "dist:mac": "electron-vite build && electron-builder --mac",
+    "dist:win": "pnpm build:sidecar && electron-vite build && electron-builder --win nsis --x64 --publish never",
+    "dist:mac": "pnpm build:sidecar && electron-vite build && electron-builder --mac --publish never",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
@@ -106,16 +112,17 @@
             "x64",
             "arm64"
           ]
-        },
-        {
-          "target": "pkg",
-          "arch": [
-            "x64",
-            "arm64"
-          ]
         }
       ],
       "artifactName": "AI-Workbench-${version}-mac-${arch}.${ext}"
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "wkmit",
+        "repo": "ai-workbench",
+        "releaseType": "release"
+      }
+    ]
   }
 }

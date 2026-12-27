@@ -1,6 +1,56 @@
 # AI 工作台
 
-本地优先的 AI 项目工作台桌面应用。当前版本 **0.11.2**：BRP / PRD 按「当前版本变更」生成，共用项目文档格式，固定骨架与角色权限等非相关章节不再强制。
+[![Latest release](https://img.shields.io/github/v/release/wkmit/ai-workbench?display_name=tag&color=ff7a2f)](https://github.com/wkmit/ai-workbench/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-2563eb)](https://github.com/wkmit/ai-workbench/releases/latest)
+[![macOS](https://img.shields.io/badge/macOS-arm64%20%7C%20x64-111827)](https://github.com/wkmit/ai-workbench/releases/latest)
+
+本地优先的 AI 项目工作台桌面应用。当前版本 **0.12.0**：Electron + React 界面、Python sidecar、四套可切换主题、GitHub Releases 自动更新与 Windows / macOS 安装包。
+
+## 界面预览
+
+![浅色 Daylight 总览界面](docs/screenshots/overview-light.png)
+
+| 信号台 · 深色总览 | 浅色 Daylight · 看板 |
+| --- | --- |
+| ![信号台深色总览](docs/screenshots/overview-dark.png) | ![浅色看板](docs/screenshots/board-light.png) |
+| **命令面板（Ctrl K）** | **控制台新人指引** |
+| ![浅色命令面板](docs/screenshots/command-palette.png) | ![控制台新人指引](docs/screenshots/onboarding.png) |
+
+> 截图使用演示工作区的测试数据；工作区本地路径已做模糊处理。
+
+## 下载与安装
+
+Windows、macOS 安装包统一发布在 [GitHub Releases](https://github.com/wkmit/ai-workbench/releases/latest)。
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `AI-Workbench-<版本>-win-x64.exe` | NSIS 安装向导，可选择安装目录；通过 `latest.yml` / blockmap 增量更新 |
+| macOS Apple Silicon | `AI-Workbench-<版本>-mac-arm64.dmg` | 适用于 M1 / M2 / M3 / M4 等 Apple Silicon；同目录提供 `.zip` 更新包与 `arm64-mac.yml` |
+| macOS Intel | `AI-Workbench-<版本>-mac-x64.dmg` | 适用于 Intel Mac；同目录提供 `.zip` 更新包与 `x64-mac.yml` |
+
+> 当前公开构建未配置 Windows 代码签名证书或 Apple Developer ID / 公证凭据，因此首次打开可能出现系统安全提示；macOS 未签名构建需要右键「打开」，自动安装更新在 macOS 上需要有效签名，Windows 打包版的自动更新链路已完整支持。
+
+### 自动更新与发布
+
+打包版在 **设置 → 工作空间 → 自动更新** 中检查并安装更新：
+
+1. 点击「检查更新」，从本仓库最新 GitHub Release 读取版本清单。
+2. 发现更高版本后点击「下载更新」，界面显示下载进度。
+3. 下载完成后点击「重启并安装」，应用退出、覆盖安装并自动重新启动。
+4. 也可以绕过应用内更新，直接在 [Releases](https://github.com/wkmit/ai-workbench/releases/latest) 下载安装包。
+
+实现方式：`electron-updater` 的 GitHub provider；Windows 使用 NSIS + `latest.yml` / `.blockmap`，macOS 使用 ZIP + DMG，并为 Apple Silicon / Intel 分别写入 `arm64-mac.yml` / `x64-mac.yml` 更新通道。环境变量 `WORKBENCH_UPDATE_URL` 仍可覆盖为自建 generic 更新源。
+
+发布新版本：
+
+```bash
+# 同步修改根目录和 apps/desktop 的 package.json version，例如 0.12.1
+git tag v0.12.1
+git push origin main --tags
+```
+
+推送 `v*` 标签会触发 [Build desktop installers](.github/workflows/release.yml)：在 Windows、macOS（Intel 与 Apple Silicon）原生 runner 上分别构建 PyInstaller sidecar 和 Electron 安装包，最后由单个发布作业同时创建 Release 并上传全部资产。`workflow_dispatch` 只用于手动验证构建，不会发布 Release。详细步骤见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ## 工作台个性化与手册归属
 
@@ -36,8 +86,9 @@ pnpm --filter @ai-workbench/desktop dist:mac
 - 语义检索依赖 `chromadb==1.5.9`、`fastembed==0.10.0` 与 BGE-small-zh-v1.5（ONNX 512 维）。知识库与记忆层使用 Chroma 持久化集合（工作区 `.workbench/cache/chroma`）；依赖/模型不可用时回退 SQLite FTS5 + 哈希向量。
 - 开发准备：`cd apps/desktop/python_backend && py -m venv .venv && .venv\\Scripts\\python.exe -m pip install -r requirements.txt`。模型缓存于 `python_backend/models/`；网络受限可先设置 `HF_ENDPOINT=https://hf-mirror.com`。可用 `WORKBENCH_PYTHON` 覆盖解释器。
 - 打包（Windows）：先安装构建依赖 `.venv\\Scripts\\python.exe -m pip install -r requirements-build.txt`，再运行 `pnpm --filter @ai-workbench/desktop dist:win`。流程会先用 PyInstaller 生成独立 sidecar（带 Chroma/FastEmbed/模型），再用 electron-builder 生成 NSIS 安装包。
-  - 安装包位于 `apps/desktop/release/AI-Workbench-0.11.2-win-x64.exe`，免安装验证目录位于 `apps/desktop/release/win-unpacked/`。
+  - 安装包位于 `apps/desktop/release/AI-Workbench-<版本>-win-x64.exe`，免安装验证目录位于 `apps/desktop/release/win-unpacked/`。
   - 首次语义检索会把随包模型复制到 `%LOCALAPPDATA%\\AI-Workbench\\models`（可用 `WORKBENCH_MODEL_DIR` 覆盖），使安装目录只读时也能运行。
+- 打包（macOS）：在对应架构的 Mac 上安装 `requirements-build.txt`，再运行 `pnpm --filter @ai-workbench/desktop dist:mac`；跨平台发布以 GitHub Actions 为准，两个架构分别使用原生 PyInstaller sidecar。
 
 ### 可配置向量记忆后端
 

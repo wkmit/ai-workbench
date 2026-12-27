@@ -1,6 +1,6 @@
-import { Activity, Bot, Check, FolderOpen, KeyRound, Palette, Plus, RefreshCw, Save, Server, Trash2 } from 'lucide-react'
+import { Activity, Bot, Check, Download, FolderOpen, KeyRound, Palette, Plus, RefreshCw, Save, Server, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import type { BootstrapData, ModelConfig, ModelProfile, ModelProvider } from '../../shared/types'
+import type { AppUpdateStatus, BootstrapData, ModelConfig, ModelProfile, ModelProvider } from '../../shared/types'
 import { MODEL_PROVIDER_PRESETS, providerNeedsApiKey } from '../../shared/modelPresets'
 import DropdownSelect from './DropdownSelect'
 import PersonalizationPanel from './PersonalizationPanel'
@@ -106,6 +106,9 @@ export default function SettingsPage({ bootstrap, onModelConfigChange, onRefresh
   const [backupBusy, setBackupBusy] = useState(false)
   const [updateBusy, setUpdateBusy] = useState(false)
   const [updateResult, setUpdateResult] = useState('')
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>('upToDate')
+  const [updateVersion, setUpdateVersion] = useState<string | undefined>(undefined)
+  const [updatePercent, setUpdatePercent] = useState<number | undefined>(undefined)
   const providerOptions = Object.entries(MODEL_PROVIDER_PRESETS).map(([id, item]) => ({
     value: id,
     label: item.label,
@@ -115,6 +118,13 @@ export default function SettingsPage({ bootstrap, onModelConfigChange, onRefresh
   useEffect(() => {
     window.workbench.bootstrap.get().then((next) => setUsageStats(next.usageStats)).catch(() => undefined)
   }, [])
+
+  useEffect(() => window.workbench.app.onUpdateEvent((event) => {
+    if (event.message) setUpdateResult(event.message)
+    if (event.version) setUpdateVersion(event.version)
+    if (typeof event.percent === 'number') setUpdatePercent(event.percent)
+    setUpdateStatus(event.status)
+  }), [])
 
   const patchProfile = (id: string, patch: Partial<ProfileDraft>): void => {
     setProfiles((current) => current.map((profile) => profile.id === id ? { ...profile, ...patch } : profile))
@@ -339,11 +349,52 @@ export default function SettingsPage({ bootstrap, onModelConfigChange, onRefresh
   const checkUpdate = async (): Promise<void> => {
     if (updateBusy) return
     setUpdateBusy(true)
+    setUpdateStatus('checking')
+    setUpdateResult('正在检查 GitHub Releases…')
+    setUpdatePercent(undefined)
     try {
       const result = await window.workbench.app.checkUpdate()
       setUpdateResult(result.message)
+      setUpdateStatus(result.status)
+      if (result.version) setUpdateVersion(result.version)
     } catch (caught) {
       setUpdateResult(caught instanceof Error ? caught.message : '检查更新失败')
+      setUpdateStatus('error')
+    } finally {
+      setUpdateBusy(false)
+    }
+  }
+
+  const downloadUpdate = async (): Promise<void> => {
+    if (updateBusy) return
+    setUpdateBusy(true)
+    setUpdateStatus('downloading')
+    setUpdateResult('正在下载更新…')
+    setUpdatePercent(0)
+    try {
+      const result = await window.workbench.app.downloadUpdate()
+      setUpdateResult(result.message)
+      setUpdateStatus(result.status)
+      if (result.version) setUpdateVersion(result.version)
+      if (result.status === 'downloaded') setUpdatePercent(100)
+    } catch (caught) {
+      setUpdateResult(caught instanceof Error ? caught.message : '下载更新失败')
+      setUpdateStatus('error')
+    } finally {
+      setUpdateBusy(false)
+    }
+  }
+
+  const installUpdate = async (): Promise<void> => {
+    if (updateBusy) return
+    setUpdateBusy(true)
+    try {
+      const result = await window.workbench.app.installUpdate()
+      setUpdateResult(result.message)
+      setUpdateStatus(result.status)
+    } catch (caught) {
+      setUpdateResult(caught instanceof Error ? caught.message : '安装更新失败')
+      setUpdateStatus('error')
     } finally {
       setUpdateBusy(false)
     }
@@ -651,16 +702,28 @@ export default function SettingsPage({ bootstrap, onModelConfigChange, onRefresh
                   <div>
                     <div className="eyebrow">AUTO UPDATE</div>
                     <h2>自动更新</h2>
-                    <p>已接入 electron-updater 基础检查。打包版本通过环境变量 WORKBENCH_UPDATE_URL 指定更新源；未配置时不会联网。</p>
+                    <p>打包版会从 GitHub Releases 检查更新：发现新版本后下载，确认后重启安装。也可以直接到 Releases 页面下载 Windows / macOS 安装包。</p>
                   </div>
-                  <span className="tag gray">基础接入</span>
+                  <span className="tag green">GitHub Releases</span>
                 </div>
                 <div className="settings-actions">
-                  <button className="btn" type="button" disabled={updateBusy} onClick={() => void checkUpdate()}>
-                    {updateBusy ? <RefreshCw size={15} className="spin" /> : <RefreshCw size={15} />}
-                    检查更新
-                  </button>
-                  <span className="settings-help">{updateResult || '当前安装包未配置更新源，不会自动下载。'}</span>
+                  {updateStatus === 'downloaded' ? (
+                    <button className="btn primary" type="button" disabled={updateBusy} onClick={() => void installUpdate()}>
+                      {updateBusy ? <RefreshCw size={15} className="spin" /> : <RefreshCw size={15} />}
+                      重启并安装{updateVersion ? ` v${updateVersion}` : ''}
+                    </button>
+                  ) : updateStatus === 'available' ? (
+                    <button className="btn primary" type="button" disabled={updateBusy} onClick={() => void downloadUpdate()}>
+                      <Download size={15} /> 下载更新{updateVersion ? ` v${updateVersion}` : ''}
+                    </button>
+                  ) : null}
+                  {updateStatus !== 'downloaded' ? (
+                    <button className="btn" type="button" disabled={updateBusy} onClick={() => void checkUpdate()}>
+                      {updateBusy ? <RefreshCw size={15} className="spin" /> : <RefreshCw size={15} />}
+                      {updateStatus === 'downloading' ? `下载中 ${updatePercent ?? 0}%` : '检查更新'}
+                    </button>
+                  ) : null}
+                  <span className="settings-help">{updateResult || '点击检查更新，从 GitHub Releases 获取最新版本。'}</span>
                 </div>
               </section>
             </>

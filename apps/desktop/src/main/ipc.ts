@@ -10,6 +10,8 @@ import type {
   AgentContextSelection,
   AgentMode,
   AgentStreamEvent,
+  AppUpdateEvent,
+  AppUpdateResult,
   BootstrapData,
   CodeRepository,
   CodeRepositoryInput,
@@ -47,6 +49,7 @@ import { captureVersionPrdScreenshots } from './prdScreenshots'
 import { decryptLocalSecret, encryptLocalSecret, LEGACY_CREDENTIAL_REF } from './secrets'
 import { VaultFillServer } from './vaultFillServer'
 import { onPythonSidecarEvent, pythonRequest, sendPythonHostResponse } from './pythonSidecar'
+import { compareVersions } from './version'
 import { WorkspaceManager } from './workspace'
 import { parseSkillUpload } from './skillParser'
 import {
@@ -381,19 +384,103 @@ export function registerIpc(manager: WorkspaceManager): void {
     platform: process.platform,
     arch: process.arch
   }))
-  ipcMain.handle('app:checkUpdate', async () => {
-    if (!app.isPackaged) return { status: 'development', message: '开发模式不检查更新；打包后会读取更新源。' }
-    const feedUrl = process.env['WORKBENCH_UPDATE_URL']?.trim()
-    if (!feedUrl) return { status: 'notConfigured', message: '未配置更新源 WORKBENCH_UPDATE_URL。' }
-    try {
-      autoUpdater.autoDownload = false
-      autoUpdater.setFeedURL({ provider: 'generic', url: feedUrl })
-      const result = await autoUpdater.checkForUpdates()
-      const latest = result?.updateInfo.version
-      return { status: latest ? 'available' : 'upToDate', message: latest ? `发现新版本 ${latest}` : '当前已是最新版本', version: latest }
-    } catch (caught) {
-      return { status: 'error', message: caught instanceof Error ? caught.message : '检查更新失败' }
+  let availableUpdateVersion: string | null = null
+  let updateDownloaded = false
+  let activeUpdateDownload: Promise<AppUpdateResult> | null = null
+  const updaterErrorMessage = (caught: unknown): string => caught instanceof Error ? caught.message : '更新服务返回未知错误'
+  const sendUpdateEvent = (event: AppUpdateEvent): void => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send('app:update-event', event)
     }
+  }
+  const updaterGuard = (): AppUpdateResult | null => app.isPackaged
+    ? null
+    : { status: 'development', message: '开发模式不执行自动更新；请安装打包版后使用。' }
+
+  autoUpdater.autoDownload = false
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.on('checking-for-update', () => sendUpdateEvent({ status: 'checking', message: '正在检查 GitHub Releases…' }))
+  autoUpdater.on('update-available', (info) => {
+    availableUpdateVersion = info.version
+    sendUpdateEvent({ status: 'available', version: info.version, message: `发现新版本 ${info.version}（当前 ${app.getVersion()}）` })
+  })
+  autoUpdater.on('update-not-available', (info) => sendUpdateEvent({
+    status: 'upToDate', version: info.version, message: `当前版本 ${app.getVersion()} 已是最新版本。`
+  }))
+  autoUpdater.on('download-progress', (progress) => sendUpdateEvent({
+    status: 'downloading',
+    version: availableUpdateVersion ?? undefined,
+    percent: Math.min(100, Math.max(0, Math.round(progress.percent))),
+    transferred: progress.transferred,
+    total: progress.total
+  }))
+  autoUpdater.on('update-downloaded', (info) => {
+    updateDownloaded = true
+    availableUpdateVersion = info.version
+    sendUpdateEvent({
+      status: 'downloaded', version: info.version, percent: 100, message: `新版本 ${info.version} 已下载，重启并安装即可。`
+    })
+  })
+  autoUpdater.on('error', (error) => sendUpdateEvent({
+    status: 'error', message: updaterErrorMessage(error)
+  }))
+
+  const checkPackagedUpdate = async (): Promise<AppUpdateResult> => {
+    try {
+      const feedUrl = process.env['WORKBENCH_UPDATE_URL']?.trim()
+      if (feedUrl) autoUpdater.setFeedURL({ provider: 'generic', url: feedUrl })
+      const result = await autoUpdater.checkForUpdates()
+      if (!result) return { status: 'error', message: '更新服务没有返回版本信息。' }
+      const latest = result.updateInfo.version
+      if (compareVersions(latest, app.getVersion()) > 0) {
+        availableUpdateVersion = latest
+        return { status: 'available', version: latest, message: `发现新版本 ${latest}（当前 ${app.getVersion()}）` }
+      }
+      availableUpdateVersion = null
+      return { status: 'upToDate', version: app.getVersion(), message: `当前版本 ${app.getVersion()} 已是最新版本。` }
+    } catch (caught) {
+      const message = updaterErrorMessage(caught)
+      sendUpdateEvent({ status: 'error', message })
+      return { status: 'error', message: `检查更新失败：${message}` }
+    }
+  }
+
+  ipcMain.handle('app:checkUpdate', async (): Promise<AppUpdateResult> => updaterGuard() ?? checkPackagedUpdate())
+  ipcMain.handle('app:downloadUpdate', async (): Promise<AppUpdateResult> => {
+    const guard = updaterGuard()
+    if (guard) return guard
+    if (updateDownloaded) {
+      return { status: 'downloaded', version: availableUpdateVersion ?? undefined, message: '更新已下载，重启并安装即可。' }
+    }
+    if (activeUpdateDownload) return activeUpdateDownload
+    if (!availableUpdateVersion) {
+      const checked = await checkPackagedUpdate()
+      if (checked.status !== 'available') return checked
+    }
+    const version = availableUpdateVersion ?? undefined
+    sendUpdateEvent({ status: 'downloading', version, percent: 0, message: '正在下载更新…' })
+    activeUpdateDownload = (async (): Promise<AppUpdateResult> => {
+      try {
+        await autoUpdater.downloadUpdate()
+        updateDownloaded = true
+        return { status: 'downloaded', version, message: '更新已下载，重启并安装即可。' }
+      } catch (caught) {
+        const message = updaterErrorMessage(caught)
+        sendUpdateEvent({ status: 'error', message })
+        return { status: 'error', message: `下载更新失败：${message}` }
+      } finally {
+        activeUpdateDownload = null
+      }
+    })()
+    return activeUpdateDownload
+  })
+  ipcMain.handle('app:installUpdate', async (): Promise<AppUpdateResult> => {
+    const guard = updaterGuard()
+    if (guard) return guard
+    if (!updateDownloaded) return { status: 'error', message: '更新尚未下载完成，请先下载更新。' }
+    const version = availableUpdateVersion ?? undefined
+    setImmediate(() => autoUpdater.quitAndInstall(false, true))
+    return { status: 'installing', version, message: '正在重启并安装更新…' }
   })
   ipcMain.handle('workspace:chooseExisting', async () => {
     await vaultFillServer.stop()
