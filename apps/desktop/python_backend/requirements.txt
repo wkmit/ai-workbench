@@ -1,0 +1,3 @@
+# Semantic path (optional; the sidecar still works in stdlib fallback mode without these).
+chromadb==1.5.9
+fastembed==0.10.0

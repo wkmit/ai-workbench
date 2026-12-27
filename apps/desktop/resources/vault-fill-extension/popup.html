@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI 工作台密码箱填充</title>
+    <style>
+      :root { font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif; color: #203a50; }
+      * { box-sizing: border-box; }
+      body { width: 360px; margin: 0; padding: 16px; background: #f6f9fb; font-size: 12px; }
+      h1 { margin: 0; color: #102a43; font-size: 16px; }
+      .sub { margin: 4px 0 14px; color: #70879a; font-size: 10px; line-height: 1.6; }
+      label { display: block; margin-top: 10px; color: #5f788d; font-size: 10px; }
+      input { width: 100%; height: 32px; margin-top: 4px; padding: 0 9px; border: 1px solid #d3e0e9; border-radius: 7px; background: #fff; color: #28475e; font: inherit; outline: none; }
+      input:focus { border-color: #0b7285; box-shadow: 0 0 0 3px rgba(11, 114, 133, .12); }
+      button { height: 34px; padding: 0 12px; border: 1px solid #0b7285; border-radius: 8px; background: #0b7285; color: #fff; cursor: pointer; font: inherit; font-weight: 650; }
+      button.secondary { border-color: #d3e0e9; background: #fff; color: #2c4a61; }
+      button:disabled { opacity: .5; cursor: default; }
+      .row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+      .status { min-height: 17px; margin-top: 9px; color: #6b8194; font-size: 10px; line-height: 1.5; }
+      .status.error { color: #b9561f; }
+      .list { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+      .card { padding: 10px; border: 1px solid #dce7f0; border-radius: 9px; background: #fff; }
+      .card strong { display: block; color: #28475e; font-size: 11px; }
+      .card small { display: block; margin-top: 2px; color: #8297a8; font-size: 9px; }
+      .card .meta { margin-top: 5px; color: #6e8597; font-size: 9px; word-break: break-all; }
+      .card button { width: 100%; height: 28px; margin-top: 8px; font-size: 10px; }
+      .empty { padding: 14px 6px; color: #8ea1b0; font-size: 10px; text-align: center; }
+      .note { margin-top: 12px; padding: 8px; border: 1px dashed #d6e2eb; border-radius: 7px; background: #fbfdff; color: #8396a7; font-size: 9px; line-height: 1.6; }
+    </style>
+  </head>
+  <body>
+    <h1>AI 工作台密码箱填充</h1>
+    <div class="sub">只读取当前项目、允许自动填充且匹配当前域名的凭据；令牌仅保存在本扩展。</div>
+    <label>本地填充服务地址<input id="serviceUrl" placeholder="http://127.0.0.1:端口" /></label>
+    <label>访问令牌<input id="token" type="password" placeholder="从工作台密码箱复制" /></label>
+    <div class="row">
+      <button id="load" type="button">读取当前页面凭据</button>
+      <button id="save" class="secondary" type="button">保存设置</button>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="list" class="list"></div>
+    <div class="note">填充前请确认页面、域名和凭据条目。填充服务只监听本机 127.0.0.1，不会把密码发送到外部网络。</div>
+    <script src="popup.js"></script>
+  </body>
+</html>

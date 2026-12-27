@@ -1,0 +1,121 @@
+{
+  "name": "@ai-workbench/desktop",
+  "version": "0.11.2",
+  "private": true,
+  "description": "Local-first AI project workbench",
+  "author": "AI Workbench",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "electron-vite build",
+    "build:sidecar:win": "node scripts/build-sidecar-win.mjs",
+    "preview": "electron-vite preview",
+    "dist:win": "pnpm build:sidecar:win && electron-vite build && electron-builder --win nsis --x64",
+    "dist:mac": "electron-vite build && electron-builder --mac",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "better-sqlite3": "^13.2.0",
+    "docx": "^9.18.0",
+    "electron-updater": "^6.8.11",
+    "lucide-react": "^1.93.0",
+    "mammoth": "^1.13.1",
+    "marked": "^18.4.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@langchain/core": "^1.5.5",
+    "@langchain/langgraph": "^1.8.1",
+    "@types/adm-zip": "^0.6.0",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.10.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.1",
+    "electron-vite": "^6.0.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "com.aiworkbench.desktop",
+    "productName": "AI 工作台",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/vault-fill-extension",
+        "to": "vault-fill-extension"
+      },
+      {
+        "from": "python_backend/dist/ai-workbench-sidecar",
+        "to": "python_backend"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "AI-Workbench-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AI 工作台"
+    },
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "pkg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "AI-Workbench-${version}-mac-${arch}.${ext}"
+    }
+  }
+}

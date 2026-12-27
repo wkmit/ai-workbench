@@ -1,0 +1,469 @@
+import { ArrowLeft, BookText, Check, FilePlus2, GitCompare, History, Pencil, RefreshCw, RotateCcw, Save } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import type { BootstrapData, DocumentRevision, DocumentSummary } from '../../shared/types'
+import Modal from './Modal'
+import MarkdownContent from './MarkdownContent'
+
+interface Props {
+  bootstrap: BootstrapData
+  onRefresh: () => Promise<void>
+}
+
+function manualToLines(doc: { title: string; content: string }): string[] {
+  return [`# ${doc.title}`, ...doc.content.split(/\r?\n/)]
+}
+
+function diffLines(before: string[], after: string[]): Array<{ type: 'same' | 'add' | 'remove'; text: string }> {
+  const rows = before.length
+  const cols = after.length
+  const table = Array.from({ length: rows + 1 }, () => new Array<number>(cols + 1).fill(0))
+  for (let row = rows - 1; row >= 0; row -= 1) {
+    for (let col = cols - 1; col >= 0; col -= 1) {
+      table[row][col] = before[row] === after[col]
+        ? table[row + 1][col + 1] + 1
+        : Math.max(table[row + 1][col], table[row][col + 1])
+    }
+  }
+  const result: Array<{ type: 'same' | 'add' | 'remove'; text: string }> = []
+  let row = 0
+  let col = 0
+  while (row < rows && col < cols) {
+    if (before[row] === after[col]) {
+      result.push({ type: 'same', text: before[row] })
+      row += 1
+      col += 1
+    } else if (table[row + 1][col] >= table[row][col + 1]) {
+      result.push({ type: 'remove', text: before[row] })
+      row += 1
+    } else {
+      result.push({ type: 'add', text: after[col] })
+      col += 1
+    }
+  }
+  while (row < rows) result.push({ type: 'remove', text: before[row++] })
+  while (col < cols) result.push({ type: 'add', text: after[col++] })
+  return result
+}
+
+function stripLeadingTitle(content: string): string {
+  return content.replace(/^#\s+[^\n]*\n+/, '')
+}
+
+function formatManualDate(value?: string): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+function formatManualDateTime(value?: string): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN')
+}
+
+export default function OperationManualPage({ bootstrap, onRefresh }: Props): React.JSX.Element {
+  const { versions } = bootstrap
+  const project = bootstrap.project!
+  const initialVersion = versions.find((version) => version.id === project.currentVersionId) || versions.find((version) => version.isCurrent) || versions[0]
+  const [view, setView] = useState<'list' | 'detail'>('list')
+  const [selectedVersionId, setSelectedVersionId] = useState(initialVersion?.id || '')
+  const [doc, setDoc] = useState<DocumentSummary | null>(null)
+  const [revisions, setRevisions] = useState<DocumentRevision[]>([])
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [editMode, setEditMode] = useState(false)
+  const [editTitle, setEditTitle] = useState('')
+  const [editContent, setEditContent] = useState('')
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [versionDocs, setVersionDocs] = useState<Record<string, DocumentSummary | null>>({})
+  const [docsLoading, setDocsLoading] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [compareOpen, setCompareOpen] = useState(false)
+  const [compareRevisionId, setCompareRevisionId] = useState('')
+
+  const selectedVersion = versions.find((version) => version.id === selectedVersionId)
+  const selectedRevision = revisions.find((revision) => revision.id === compareRevisionId) || null
+  const diff = useMemo(() => {
+    if (!doc || !selectedRevision) return []
+    return diffLines(manualToLines(selectedRevision), manualToLines(doc))
+  }, [doc, selectedRevision])
+
+  const loadRevisions = async (documentId: string): Promise<void> => {
+    if (!documentId) {
+      setRevisions([])
+      return
+    }
+    setRevisions(await window.workbench.documents.versions(documentId))
+  }
+
+  useEffect(() => {
+    if (view !== 'list') return
+    let cancelled = false
+    setDocsLoading(true)
+    Promise.all(versions.map(async (version) => {
+      try {
+        return [version.id, await window.workbench.manual.get(version.id)] as const
+      } catch {
+        return [version.id, null] as const
+      }
+    })).then((entries) => {
+      if (!cancelled) setVersionDocs(Object.fromEntries(entries))
+    }).finally(() => {
+      if (!cancelled) setDocsLoading(false)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [view, versions])
+
+  useEffect(() => {
+    if (view !== 'detail') return
+    if (!selectedVersionId) {
+      setDoc(null)
+      setRevisions([])
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    setError('')
+    setEditMode(false)
+    setUpdateOpen(false)
+    setHistoryOpen(false)
+    setCompareOpen(false)
+    setCompareRevisionId('')
+    window.workbench.manual.get(selectedVersionId)
+      .then(async (next) => {
+        if (cancelled) return
+        setDoc(next)
+        if (next) {
+          try {
+            const list = await window.workbench.documents.versions(next.id)
+            if (!cancelled) setRevisions(list)
+          } catch {
+            if (!cancelled) setRevisions([])
+          }
+        } else {
+          setRevisions([])
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) setError(caught instanceof Error ? caught.message : '加载操作手册失败')
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedVersionId, view])
+
+  const openDetail = (versionId: string): void => {
+    setSelectedVersionId(versionId)
+    setView('detail')
+    setMessage('')
+    setError('')
+  }
+
+  const generate = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const next = await window.workbench.manual.generate(selectedVersionId || undefined)
+      setDoc(next)
+      if (next.versionId) setSelectedVersionId(next.versionId)
+      setUpdateOpen(false)
+      await loadRevisions(next.id)
+      setMessage('已生成面向业务用户的项目操作手册，并自动保存到项目文档')
+      await onRefresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '生成操作手册失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const beginEdit = (): void => {
+    if (!doc) return
+    setEditMode(true)
+    setEditTitle(doc.title)
+    setEditContent(doc.content)
+    setMessage('')
+    setError('')
+  }
+
+  const save = async (): Promise<void> => {
+    if (busy || !editContent.trim()) return
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const next = await window.workbench.manual.save(selectedVersionId || undefined, {
+        title: editTitle.trim(),
+        content: editContent
+      })
+      setDoc(next)
+      setEditMode(false)
+      await loadRevisions(next.id)
+      setMessage('操作手册已保存并同步到项目文档')
+      await onRefresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '保存操作手册失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const restore = async (revision: DocumentRevision): Promise<void> => {
+    if (!window.confirm(`确认回滚到 ${new Date(revision.createdAt).toLocaleString('zh-CN')} 的操作手册版本？`)) return
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const next = await window.workbench.documents.restoreVersion(revision.id)
+      setDoc(next)
+      setHistoryOpen(false)
+      await loadRevisions(next.id)
+      setMessage('操作手册已回滚到历史版本')
+      await onRefresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '回滚操作手册失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openCompare = (revisionId?: string): void => {
+    const targetId = revisionId || compareRevisionId || revisions[0]?.id || ''
+    if (!targetId) {
+      setError('当前版本还没有历史版本可对比')
+      return
+    }
+    setCompareRevisionId(targetId)
+    setHistoryOpen(false)
+    setCompareOpen(true)
+  }
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">{view === 'list' ? 'PROJECT OUTPUT · USER MANUAL' : 'PROJECT OUTPUT · USER MANUAL DETAIL'}</div>
+          <h1>{view === 'list' ? '项目操作手册' : `${selectedVersion?.label || ''} 操作手册`}</h1>
+          <p className="subtle">
+            {view === 'list'
+              ? '项目产出物，面向当前项目的业务用户（最终使用者）。按版本生成与维护，用于指导上手、日常操作、验收与异常处理；它不是工作台自身的使用说明。'
+              : '当前版本面向业务用户的项目操作手册；可更新、手动编辑、查看历史版本与对比。'}
+          </p>
+        </div>
+        <div className="head-actions">
+          {view === 'detail' ? (
+            <button className="btn" type="button" onClick={() => { setView('list'); setMessage(''); setError('') }}>
+              <ArrowLeft size={14} /> 返回版本列表
+            </button>
+          ) : null}
+          <span className="tag purple">{versions.length} 个版本</span>
+          {view === 'detail' && selectedVersion?.isCurrent ? <span className="tag green">当前版本</span> : null}
+        </div>
+      </div>
+
+      {message ? <div className="form-success"><Check size={15} /> {message}</div> : null}
+      {error ? <div className="form-error" role="alert">{error}</div> : null}
+
+      {view === 'list' ? (
+        <section className="panel prd-list-panel">
+          <div className="panel-heading compact">
+            <div>
+              <div className="eyebrow">DELIVERED TO BUSINESS USERS</div>
+              <h3>版本列表</h3>
+              <p>每个版本独立维护一份面向业务用户的操作手册，随项目交付物一起交给业务人员使用；点击「详情」进入版本。</p>
+            </div>
+            <span className="tag gray">{versions.length} 个版本</span>
+          </div>
+          <div className="prd-version-table">
+            <div className="prd-version-head brp-version-head">
+              <span>版本</span>
+              <span>发布状态</span>
+              <span>手册状态</span>
+              <span>更新时间</span>
+              <span>操作</span>
+            </div>
+            {versions.map((version) => {
+              const currentDoc = versionDocs[version.id]
+              return (
+                <div className="prd-version-row brp-version-row" key={version.id}>
+                  <div className="prd-version-copy">
+                    <strong>{version.label}</strong>
+                    {version.isCurrent ? <span className="tag green">当前</span> : null}
+                    <small>{version.date}</small>
+                  </div>
+                  <span className={`tag ${version.releaseStatus === '已上线' ? 'green' : version.releaseStatus === '开发中' ? 'orange' : 'gray'}`}>{version.releaseStatus || version.status}</span>
+                  <span className={`tag ${currentDoc ? 'navy' : 'gray'}`}>{docsLoading ? '加载中…' : currentDoc ? '已生成' : '未生成'}</span>
+                  <span className="prd-list-meta">{formatManualDate(currentDoc?.updatedAt)}</span>
+                  <div className="prd-list-actions">
+                    <button className="btn tiny" type="button" onClick={() => openDetail(version.id)}>详情</button>
+                  </div>
+                </div>
+              )
+            })}
+            {!versions.length ? <div className="empty-state">当前项目还没有版本。</div> : null}
+          </div>
+        </section>
+      ) : (
+        <section className="prd-document panel">
+          {loading ? (
+            <div className="empty-state"><RefreshCw size={18} className="spin" /> 正在加载操作手册</div>
+          ) : doc ? (
+            <>
+              <div className="prd-document-head">
+                <div>
+                  <div className="eyebrow">PROJECT USER MANUAL · {selectedVersion?.label || '当前版本'}</div>
+                  <h2>{doc.title}</h2>
+                  <p>面向业务用户的项目产出物 · 更新于 {formatManualDateTime(doc.updatedAt)} · {revisions.length} 个历史版本</p>
+                </div>
+                <div className="prd-document-actions">
+                  <button className="btn tiny" type="button" onClick={() => setUpdateOpen(true)}><RefreshCw size={13} /> 更新操作手册</button>
+                  <button className="btn tiny" type="button" onClick={beginEdit}><Pencil size={13} /> 手动编辑</button>
+                  <button className="btn tiny" type="button" onClick={() => setHistoryOpen(true)}><History size={13} /> 历史版本</button>
+                  <button className="btn tiny" type="button" onClick={() => openCompare()}><GitCompare size={13} /> 版本对比</button>
+                </div>
+              </div>
+              <div className="brp-content">
+                <MarkdownContent content={stripLeadingTitle(doc.content)} />
+              </div>
+              <div className="docs-foot">
+                <span>项目产出物 · 面向当前项目的业务用户，可手动编辑并保留历史版本</span>
+                <span>自动保存在项目文档 · 按业务单元 / 版本归类</span>
+              </div>
+            </>
+          ) : (
+            <div className="prd-empty">
+              <div className="placeholder-icon"><BookText size={28} /></div>
+              <h2>这个版本还没有面向业务用户的操作手册</h2>
+              <p>操作手册是项目产出物，按版本生成，用于指导业务人员使用当前版本的功能与流程；生成后会自动保存到项目文档。</p>
+              <button className="btn primary" type="button" disabled={busy} onClick={() => setUpdateOpen(true)}>
+                <FilePlus2 size={15} /> 生成操作手册
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      <Modal
+        open={updateOpen}
+        title={doc ? '更新操作手册' : '生成操作手册'}
+        eyebrow={`UPDATE MANUAL · ${selectedVersion?.label || ''}`}
+        subtitle="基于当前版本的需求、设计与 PRD 生成面向业务用户的项目操作手册；重新生成会覆盖当前手动修改，历史版本保留在项目文档历史中。"
+        size="md"
+        onClose={() => setUpdateOpen(false)}
+        footer={(
+          <>
+            <button className="btn" type="button" onClick={() => setUpdateOpen(false)}>取消</button>
+            <button className="btn primary" type="button" disabled={busy} onClick={() => void generate()}>
+              {busy ? <RefreshCw size={14} className="spin" /> : <FilePlus2 size={14} />} {doc ? '确认更新操作手册' : '生成操作手册草稿'}
+            </button>
+          </>
+        )}
+      >
+        <p className="prd-update-note">操作手册是项目产出物，面向当前项目的业务用户。更新后会同步到项目文档并生成历史版本。</p>
+      </Modal>
+
+      <Modal
+        open={editMode}
+        title="手动编辑操作手册"
+        eyebrow={`EDIT 操作手册 · ${selectedVersion?.label || ''}`}
+        subtitle="保存后自动同步到项目文档并保留文档历史版本。"
+        size="xl"
+        onClose={() => setEditMode(false)}
+        footer={(
+          <>
+            <button className="btn" type="button" onClick={() => setEditMode(false)}>取消</button>
+            <button className="btn primary" type="button" disabled={busy || !editContent.trim()} onClick={() => void save()}>
+              {busy ? <RefreshCw size={13} className="spin" /> : <Save size={13} />} 保存操作手册
+            </button>
+          </>
+        )}
+      >
+        <div className="prd-edit-meta">
+          <input value={editTitle} onChange={(event) => setEditTitle(event.target.value)} placeholder="操作手册标题" />
+        </div>
+        <div className="prd-editor">
+          <textarea
+            className="brp-editor"
+            value={editContent}
+            onChange={(event) => setEditContent(event.target.value)}
+            rows={22}
+            placeholder="输入当前版本的操作手册内容"
+          />
+        </div>
+      </Modal>
+
+      <Modal
+        open={historyOpen}
+        title="历史版本"
+        eyebrow={`MANUAL HISTORY · ${selectedVersion?.label || ''}`}
+        subtitle="查看该版本操作手册的保存历史；可对比当前版本或回滚到历史版本。"
+        size="lg"
+        onClose={() => setHistoryOpen(false)}
+      >
+        {revisions.length ? (
+          <div className="prd-revision-list">
+            {revisions.map((revision) => (
+              <div className="prd-revision-row" key={revision.id}>
+                <span className="tag navy">v{revision.versionNo}</span>
+                <div className="prd-revision-copy">
+                  <strong>{revision.title}</strong>
+                  <small>{new Date(revision.createdAt).toLocaleString('zh-CN')} · {revision.source}</small>
+                </div>
+                <button className="btn tiny" type="button" onClick={() => openCompare(revision.id)}><GitCompare size={12} /> 对比</button>
+                <button className="btn tiny" type="button" onClick={() => void restore(revision)}><RotateCcw size={12} /> 回滚</button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="empty-state">还没有历史版本。</div>
+        )}
+      </Modal>
+
+      <Modal
+        open={compareOpen}
+        title="操作手册版本对比"
+        eyebrow={selectedRevision ? `DIFF · ${new Date(selectedRevision.createdAt).toLocaleString('zh-CN')} → 当前` : 'DIFF'}
+        subtitle="绿色为当前版本新增，橙色为历史版本被移除或替换的内容。"
+        size="xl"
+        onClose={() => setCompareOpen(false)}
+      >
+        {revisions.length ? (
+          <>
+            <div className="prd-compare-toolbar">
+              <label className="form-field">
+                <span>对比历史版本</span>
+                <select value={compareRevisionId} onChange={(event) => setCompareRevisionId(event.target.value)}>
+                  {revisions.map((revision) => (
+                    <option key={revision.id} value={revision.id}>v{revision.versionNo} · {new Date(revision.createdAt).toLocaleString('zh-CN')} · {revision.source}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="prd-diff">
+              <div className="prd-diff-lines">
+                {diff.map((line, index) => (
+                  <div className={`prd-diff-line ${line.type}`} key={index}>
+                    <span>{line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}</span>
+                    <code>{line.text || ' '}</code>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="empty-state">当前版本还没有历史版本可对比。</div>
+        )}
+      </Modal>
+    </>
+  )
+}

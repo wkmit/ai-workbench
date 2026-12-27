@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "AI 工作台密码箱填充",
+  "version": "0.1.0",
+  "description": "通过本机 AI 工作台密码箱安全填充当前网页的账号与密码。",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "https://*/*", "http://*/*"],
+  "action": {
+    "default_title": "AI 工作台密码箱填充",
+    "default_popup": "popup.html"
+  }
+}

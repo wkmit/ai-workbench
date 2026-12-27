@@ -1,0 +1,892 @@
+[
+  {
+    "name": "workbench_get_context",
+    "description": "读取当前项目上下文：项目、业务单元、版本、需求、文档、技能、工作流与 MCP 名称。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_list_projects",
+    "description": "列出工作空间中的项目。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_get_existing_functionality",
+    "description": "读取当前项目的已有功能与原逻辑快照：来自代码库索引的页面/组件、路由、接口、数据模型、现有链路、前端设计基线与既有需求设计。可按需求文本匹配相似已有功能。需求拆解、设计分析、生成原型/BRP/PRD 前应先调用，标注复用、改造或新增，不得脱离已有实现臆断。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "可选：需求标题、描述或关键词，用于匹配最相关的已有功能"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "可选：业务单元 ID，仅返回全项目与该单元适用的代码库"
+        },
+        "limit": {
+          "type": "number",
+          "description": "可选：最多匹配多少条已有功能，默认 16，最大 40"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_get_memory",
+    "description": "读取当前项目的设定记忆、项目记忆与版本记忆。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略；默认当前版本"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_list_versions",
+    "description": "列出当前项目的版本与当前版本。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_list_requirements",
+    "description": "列出当前项目的需求摘要。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_get_requirement",
+    "description": "读取一条需求及其需求点、关联文档。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "需求 ID"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_list_documents",
+    "description": "列出当前项目的文档摘要，不含正文。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_get_prd",
+    "description": "读取当前项目某个版本的 PRD；不传版本时读取当前版本。只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_read_tool_output",
+    "description": "分页读取被落盘保存的超大工具输出。工具结果里出现 outputId 时调用；只读。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "outputId": {
+          "type": "string",
+          "description": "工具结果摘要中给出的 24 位 outputId"
+        },
+        "start": {
+          "type": "number",
+          "description": "起始字符偏移，默认 0"
+        },
+        "maxChars": {
+          "type": "number",
+          "description": "本次读取字符数，默认 2000，最大 2400"
+        }
+      },
+      "required": [
+        "outputId"
+      ],
+      "additionalProperties": false
+    },
+    "write": false
+  },
+  {
+    "name": "workbench_create_project",
+    "description": "新建项目，并自动生成主业务单元、初始版本 v0.1、默认环境与内置 SKILL/MCP。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "项目名称"
+        },
+        "shortName": {
+          "type": "string",
+          "description": "项目简称，可省略"
+        },
+        "summary": {
+          "type": "string",
+          "description": "项目摘要，可省略"
+        },
+        "stage": {
+          "type": "string",
+          "description": "当前阶段，可省略"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_update_project",
+    "description": "更新当前项目的名称、简称、摘要、阶段或进度。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "项目名称，可省略"
+        },
+        "shortName": {
+          "type": "string",
+          "description": "项目简称，可省略"
+        },
+        "summary": {
+          "type": "string",
+          "description": "项目摘要，可省略"
+        },
+        "stage": {
+          "type": "string",
+          "description": "当前阶段，可省略"
+        },
+        "progress": {
+          "type": "number",
+          "description": "进度 0-100，可省略"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_set_current_project",
+    "description": "切换当前项目。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目 ID"
+        }
+      },
+      "required": [
+        "projectId"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_create_version",
+    "description": "在当前项目新增版本。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "版本号，例如 v1.4"
+        },
+        "summary": {
+          "type": "string",
+          "description": "版本摘要"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略"
+        }
+      },
+      "required": [
+        "label",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_update_version",
+    "description": "更新版本号、摘要、状态或业务单元。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID"
+        },
+        "label": {
+          "type": "string",
+          "description": "版本号，可省略"
+        },
+        "summary": {
+          "type": "string",
+          "description": "版本摘要，可省略"
+        },
+        "status": {
+          "type": "string",
+          "description": "状态，可省略"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略"
+        }
+      },
+      "required": [
+        "versionId"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_set_current_version",
+    "description": "切换当前版本。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID"
+        }
+      },
+      "required": [
+        "versionId"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_create_requirement",
+    "description": "仅在确认只有「一个独立需求」时使用：创建该需求，并可按描述创建由你理解拆分出的需求点。创建前先调用 workbench_get_existing_functionality 对照已有功能与原逻辑，在需求点中写清复用/改造/新增。一次输入包含多个独立需求（尤其是出现多个需求号/编号）时，必须改用 workbench_create_requirements_batch 分别创建，绝不能合并成一个需求。执行模式直接写入。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "requirementNo": {
+          "type": "string",
+          "description": "可选。仅填写用户在输入中明确给出的需求号（如 REQ-001、1.2）；必须原样保留并规范化大写，不要编造或复用序号"
+        },
+        "title": {
+          "type": "string",
+          "description": "需求标题"
+        },
+        "summary": {
+          "type": "string",
+          "description": "需求描述：保留用户给出的需求标题、需求号和完整描述语义"
+        },
+        "points": {
+          "type": "array",
+          "description": "根据该需求的描述理解后拆分出的需求点；每个需求至少 1 个，不要把多个独立需求写成一个需求点",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "需求点标题，可独立验收的事项"
+              },
+              "detail": {
+                "type": "string",
+                "description": "需求点说明，可省略"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略"
+        },
+        "priority": {
+          "type": "string",
+          "description": "P0 / P1 / P2，可省略"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_create_requirements_batch",
+    "description": "批量创建多个独立需求，并为每个需求写入按描述理解拆分出的需求点。拆解前先调用 workbench_get_existing_functionality 对照现有页面、路由、接口、数据模型与原逻辑；对可复用能力在需求点中写明复用/改造点，不重复建设。只要用户一次输入两个及以上需求（多条标题+描述、列表、尤其存在多个需求号/编号），必须使用本工具并逐项提交：① 有需求号时按需求号逐项拆分，把原始需求号写入 requirementNo，不得改用自动编号，也不要编造需求号；② 没有需求号时根据语义自动判断独立需求个数并逐项创建；③ 每个需求单独 title/description，description 不要省略关键细节；④ 每个需求根据其描述拆出至少一个可独立验证的需求点 points（标题+说明），不得把多个独立需求塞进一个需求的 points。仅执行模式允许调用，直接写入。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略；默认当前版本"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略"
+        },
+        "priority": {
+          "type": "string",
+          "description": "默认优先级 P0 / P1 / P2，可省略"
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "requirementNo": {
+                "type": "string",
+                "description": "可选。仅填写用户在输入中明确给出的需求号（如 REQ-001、1.2）；必须原样保留并规范化大写，不要编造或复用序号"
+              },
+              "title": {
+                "type": "string",
+                "description": "该独立需求的标题"
+              },
+              "description": {
+                "type": "string",
+                "description": "该独立需求的完整描述，保留用户输入中的需求号/标题/细节，不要混入其他需求"
+              },
+              "priority": {
+                "type": "string",
+                "description": "该需求优先级 P0 / P1 / P2，可省略"
+              },
+              "points": {
+                "type": "array",
+                "description": "根据该需求的描述理解后拆分出的需求点；每个需求至少 1 个，不要把多个独立需求写成一个需求点",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "description": "需求点标题，可独立验收的事项"
+                    },
+                    "detail": {
+                      "type": "string",
+                      "description": "需求点说明，可省略"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "title",
+              "description",
+              "points"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "requirements"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_update_requirement",
+    "description": "更新需求标题、描述、版本、业务单元、优先级、完善/交付/设计状态。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "需求 ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "标题，可省略"
+        },
+        "summary": {
+          "type": "string",
+          "description": "描述，可省略"
+        },
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略"
+        },
+        "priority": {
+          "type": "string",
+          "description": "优先级，可省略"
+        },
+        "refineStatus": {
+          "type": "string",
+          "description": "完善状态，可省略"
+        },
+        "deliveryStatus": {
+          "type": "string",
+          "description": "交付状态，可省略"
+        },
+        "designStatus": {
+          "type": "string",
+          "description": "设计状态，可省略"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_delete_requirement",
+    "description": "删除需求及其需求点与文档关联。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "需求 ID"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true,
+    "confirmation": "P0"
+  },
+  {
+    "name": "workbench_add_requirement_point",
+    "description": "为需求新增需求点。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "requirementId": {
+          "type": "string",
+          "description": "需求 ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "需求点标题"
+        },
+        "detail": {
+          "type": "string",
+          "description": "说明，可省略"
+        }
+      },
+      "required": [
+        "requirementId",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_update_requirement_point",
+    "description": "更新需求点标题、说明或状态。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "需求点 ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "标题，可省略"
+        },
+        "detail": {
+          "type": "string",
+          "description": "说明，可省略"
+        },
+        "status": {
+          "type": "string",
+          "description": "状态，可省略"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_delete_requirement_point",
+    "description": "删除需求点。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "需求点 ID"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true,
+    "confirmation": "P0"
+  },
+  {
+    "name": "workbench_link_requirement_document",
+    "description": "关联或取消关联需求与项目文档。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "requirementId": {
+          "type": "string",
+          "description": "需求 ID"
+        },
+        "documentId": {
+          "type": "string",
+          "description": "文档 ID"
+        },
+        "linked": {
+          "type": "boolean",
+          "description": "true 关联，false 取消关联"
+        }
+      },
+      "required": [
+        "requirementId",
+        "documentId"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_create_document",
+    "description": "在当前项目创建项目文档；生成的设计类文档默认按业务单元 / 版本归类到项目文档目录。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "文档标题"
+        },
+        "type": {
+          "type": "string",
+          "description": "类型，例如 会议 / 需求 / 规则 / 文档"
+        },
+        "content": {
+          "type": "string",
+          "description": "Markdown 正文"
+        },
+        "status": {
+          "type": "string",
+          "description": "状态，可省略"
+        },
+        "folderId": {
+          "type": "string",
+          "description": "文件夹 ID，可省略"
+        },
+        "businessUnitId": {
+          "type": "string",
+          "description": "业务单元 ID，可省略（默认当前版本所属业务单元）"
+        },
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略（默认当前版本）"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_update_document",
+    "description": "更新文档标题、类型、状态、正文、目录或启用状态。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "文档 ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "标题，可省略"
+        },
+        "type": {
+          "type": "string",
+          "description": "类型，可省略"
+        },
+        "status": {
+          "type": "string",
+          "description": "状态，可省略"
+        },
+        "content": {
+          "type": "string",
+          "description": "正文，可省略"
+        },
+        "folderId": {
+          "type": "string",
+          "description": "文件夹 ID，可省略"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "是否启用，可省略"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_delete_document",
+    "description": "删除项目文档并移除需求关联。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "文档 ID"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "write": true,
+    "confirmation": "P0"
+  },
+  {
+    "name": "workbench_create_folder",
+    "description": "创建项目文档文件夹。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "文件夹名称"
+        },
+        "parentId": {
+          "type": "string",
+          "description": "父文件夹 ID，可省略"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_generate_brp",
+    "description": "为当前版本（或指定版本）生成纯文字 BRP 草稿并同步到项目文档；会先对照已有功能与原逻辑（As-Is）再写版本范围。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_save_brp",
+    "description": "写入或更新版本 BRP 的标题与纯文字正文，并同步到项目文档。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        },
+        "title": {
+          "type": "string",
+          "description": "标题，可省略"
+        },
+        "content": {
+          "type": "string",
+          "description": "BRP 正文"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_generate_prototype",
+    "description": "在版本级原型基础上，仅为指定需求新增/更新其原型页面，保留其他需求的原型页面；不整体重建版本原型。生成时会匹配已有功能并依据前端代码库设计基线进行风格自检迭代。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "requirementId": {
+          "type": "string",
+          "description": "需求 ID"
+        }
+      },
+      "required": [
+        "requirementId"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_check_version_risks",
+    "description": "检测当前版本与未上线版本之间的需求冲突、重复建设与跨版本风险，输出风险项和风险报告。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_generate_prd",
+    "description": "为版本生成 PRD 草稿；会先对照已有功能与原逻辑与前端设计基线。若已存在则返回现有 PRD。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID，可省略"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "write": true
+  },
+  {
+    "name": "workbench_save_prd",
+    "description": "写入或更新版本 PRD 的标题、版本号和章节。执行模式需沙箱确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "description": "版本 ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "PRD 标题，可省略"
+        },
+        "version": {
+          "type": "string",
+          "description": "文档版本，可省略"
+        },
+        "sections": {
+          "type": "array",
+          "description": "PRD 章节数组",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "body"
+            ]
+          }
+        }
+      },
+      "required": [
+        "versionId",
+        "sections"
+      ],
+      "additionalProperties": false
+    },
+    "write": true
+  }
+]

@@ -1,0 +1,27 @@
+node_modules/
+.pnpm-store/
+out/
+dist/
+release/
+.vite/
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+*.local
+.DS_Store
+Thumbs.db
+
+# Local runtime workspaces created during development
+*.workbench-test/
+.workbench-dev/
+.workbench/
+
+# Packaged Python runtime, local model caches and PyInstaller output
+apps/desktop/python_backend/models/
+apps/desktop/python_backend/build/
+
+# Local references, prototype exports and design-review artifacts
+产品/
+_build/
+.design/
