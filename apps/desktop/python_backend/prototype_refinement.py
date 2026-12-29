@@ -84,13 +84,17 @@ def _theme_css(profile, context):
         f".shell{{background:{background};}}",
         f".side{{background:{sidebar};border-right-color:{border};}}",
         f".topbar{{background:{surface};border-bottom-color:{border};}}",
-        f".panel,.stat,.shortcut,.modal,.table-wrap,.search,.user-btn,.btn,.field input,.field select,.field textarea{{border-color:{border};}}",
+        f".panel,.stat,.shortcut,.modal,.table-wrap,.search,.user-btn,.btn,.field input,.field select,.field textarea,.filter-card,.table-card,.drawer,.d-head,.d-foot,.input,.select,.textarea,.record-row,.col-panel,.col-set-panel{{border-color:{border};}}",
         f".panel,.stat,.shortcut,.modal{{border-radius:{radius};}}",
+        f".filter-card,.table-card,.drawer,.d-head,.d-foot{{background:{surface};}}",
         f".btn,.field input,.field select,.field textarea,.search,.user-btn{{border-radius:calc({_css_safe(profile.get('borderRadius') or '10px')} - 2px);}}",
         f".panel,.stat,.shortcut,.side,.topbar{{color:{text};}}",
         f".page-head h1,.modal-head h3,.detail-rows strong,.approval-detail h3{{color:{text};}}",
         f".page-head p,.muted,.side-title,.side-foot,.crumbs,.table th,.hint{{color:{muted};}}",
         f".table th{{background:{soft};}}",
+        f".table td{{color:{text};}}",
+        f".tab-item.on,.tag-item.on,.status-tab.on,.page-btn.on{{background:{soft};color:{primary};}}",
+        f".side-group-title,.side-title,.side-foot,.record-time,.col-name{{color:{muted};}}",
         f".side .nav-item{{color:{side_muted};}}",
         f".side .nav-item:hover{{background:{side_active_bg};color:{side_text};}}",
         f".side .nav-item.active{{background:{side_active_bg};color:{side_active_text};}}",
@@ -137,6 +141,19 @@ def _build_checks(profile, references_count):
         {
             "label": "交互原型结构完整", "expected": True,
             "passed": lambda html: "interactive-prototype-v2" in html and "data-act" in html,
+        },
+        {
+            "label": "业务页面组件（查询区 / 表格 / 抽屉 / 分页 / 确认框）", "expected": True,
+            "passed": lambda html: all(marker in html for marker in (
+                'data-proto="filter-card"', 'data-proto="table-card"', 'data-proto="drawer"',
+                'data-proto="pagination"', 'data-proto="confirm"',
+            )),
+        },
+        {
+            "label": "状态驱动交互与校验（筛选 / 排序 / 列筛选 / 勾选 / 审核 / 角色）", "expected": True,
+            "passed": lambda html: all(token in html for token in (
+                "allowedStatuses", "biz-filter", "colFilters", "confirm-ok", "drawer-save", "roleKind",
+            )),
         },
         {
             "label": "应用前端代码库设计令牌", "expected": _has_design_token_expectation(profile),

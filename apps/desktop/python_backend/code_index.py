@@ -31,7 +31,7 @@ def _unique(values, limit=80):
             continue
         seen.add(clean)
         result.append(clean)
-        if len(result) >= limit:
+        if limit is not None and len(result) >= limit:
             break
     return result
 
@@ -381,50 +381,90 @@ def _run_git(arguments, timeout=300_000):
     return completed.stdout or ""
 
 
-def sync_code_repository(repository, cache_path=None):
-    if repository.get("sourceType") != "remote":
-        root = str(pathlib.Path(repository.get("path") or "").resolve())
-        if not pathlib.Path(root).is_dir():
+def _resolve_remote_default_branch(source):
+    try:
+        output = _run_git(["ls-remote", "--symref", source, "HEAD"], 30_000)
+        for line in output.splitlines():
+            if line.startswith("ref: ") and line.endswith(" HEAD"):
+                return line[len("ref: "):-len(" HEAD")].replace("refs/heads/", "", 1)
+    except Exception:
+        pass
+    try:
+        output = _run_git(["ls-remote", "--heads", source], 30_000)
+        names = [line.split("\t")[1].replace("refs/heads/", "", 1).strip() for line in output.splitlines() if "\t" in line]
+        for candidate in ("main", "master"):
+            if candidate in names:
+                return candidate
+        if names:
+            return sorted(names)[0]
+    except Exception:
+        pass
+    return ""
+
+
+def sync_code_repository(repository, cache_path=None, branch=None):
+    """Sync one branch of a repository into the shared bare mirror and commit worktree.
+
+    The bare mirror (``<cache>/mirror.git``) is shared by every project, business
+    unit and branch of the repository. Worktrees and indexes are keyed by the
+    resolved commit so identical branches share them.
+    """
+    requested = str(branch if branch is not None else repository.get("branch") or "").strip()
+    source_type = repository.get("sourceType")
+    if source_type != "remote":
+        root = pathlib.Path(repository.get("path") or "").resolve()
+        if not root.is_dir():
             raise ValueError("代码库路径不是目录")
-        requested = str(repository.get("branch") or "").strip()
         current = ""
+        current_commit = ""
         try:
-            current = _run_git(["-C", root, "rev-parse", "--abbrev-ref", "HEAD"], 15_000).strip()
+            current = _run_git(["-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"], 15_000).strip()
             if current == "HEAD":
                 current = ""
+            current_commit = _run_git(["-C", str(root), "rev-parse", "HEAD"], 15_000).strip()
         except Exception:
             pass
-        if current and requested and requested != current and cache_path:
-            target = pathlib.Path(cache_path).resolve()
-            shutil.rmtree(target, ignore_errors=True)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                _run_git(["clone", "--depth", "1", "--single-branch", "--branch", requested, root, str(target)], 180_000)
-            except Exception as error:
-                shutil.rmtree(target, ignore_errors=True)
-                raise RuntimeError(f"本地代码库分支读取失败：{error}")
-            return {"path": str(target), "branch": requested}
-        return {"path": root, "branch": current or requested}
-    target = pathlib.Path(repository.get("path") or "").resolve()
-    shutil.rmtree(target, ignore_errors=True)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    arguments = ["clone", "--depth", "1", "--single-branch"]
-    requested = str(repository.get("branch") or "").strip()
-    if requested:
-        arguments.extend(["--branch", requested])
-    arguments.extend([str(repository.get("remoteUrl") or ""), str(target)])
+        if not current:
+            # A plain local directory that is not a Git checkout still works as a folder.
+            return {"path": str(root), "branch": requested, "commit": ""}
+        if not requested or requested == current:
+            return {"path": str(root), "branch": current, "commit": current_commit}
+        source = root.as_uri()
+        effective = requested
+    else:
+        source = str(repository.get("remoteUrl") or "").strip()
+        if not source:
+            raise ValueError("在线代码库地址不能为空")
+        effective = requested or _resolve_remote_default_branch(source)
+    if not effective:
+        raise RuntimeError("无法确定代码库分支，请选择分支")
+    cache_root = pathlib.Path(cache_path or repository.get("path") or "").resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    mirror = cache_root / "mirror.git"
+    if not (mirror / "HEAD").exists():
+        shutil.rmtree(mirror, ignore_errors=True)
+        mirror.mkdir(parents=True, exist_ok=True)
+        _run_git(["init", "--bare", str(mirror)], 30_000)
+    fetch_ref = f"+refs/heads/{effective}:refs/heads/{effective}"
     try:
-        _run_git(arguments, 300_000)
-    except Exception as error:
-        shutil.rmtree(target, ignore_errors=True)
-        raise RuntimeError(f"在线代码库拉取失败：{error}")
-    branch = requested
-    if not branch:
+        _run_git(["--git-dir", str(mirror), "fetch", "--depth", "1", source, fetch_ref], 180_000)
+    except Exception:
         try:
-            branch = _run_git(["-C", str(target), "rev-parse", "--abbrev-ref", "HEAD"], 15_000).strip()
+            _run_git(["--git-dir", str(mirror), "fetch", source, fetch_ref], 180_000)
+        except Exception as error:
+            raise RuntimeError(f"代码库分支拉取失败：{error}")
+    commit = _run_git(["--git-dir", str(mirror), "rev-parse", f"refs/heads/{effective}"], 15_000).strip()
+    worktrees = cache_root / "worktrees"
+    worktree = worktrees / commit
+    if not (worktree / ".git").exists():
+        shutil.rmtree(worktree, ignore_errors=True)
+        worktrees.mkdir(parents=True, exist_ok=True)
+        try:
+            _run_git(["--git-dir", str(mirror), "worktree", "prune"], 15_000)
         except Exception:
-            branch = ""
-    return {"path": str(target), "branch": branch}
+            pass
+        _run_git(["--git-dir", str(mirror), "worktree", "add", "--detach", str(worktree), commit], 180_000)
+    return {"path": str(worktree), "branch": effective, "commit": commit}
 
 
 def list_repository_branches(source_type, source_value):
@@ -433,22 +473,38 @@ def list_repository_branches(source_type, source_value):
         raise ValueError("请先填写代码库地址或本地路径")
     try:
         if source_type == "remote":
-            output = _run_git(["ls-remote", "--heads", source], 60_000)
+            output = _run_git(["ls-remote", "--heads", source], 120_000)
         else:
-            output = _run_git(["-C", str(pathlib.Path(source).resolve()), "for-each-ref", "--format=%(refname:short)", "refs/heads"], 30_000)
+            output = _run_git([
+                "-C", str(pathlib.Path(source).resolve()),
+                "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes",
+            ], 30_000)
     except Exception as error:
         if source_type == "local":
             return []
         raise RuntimeError(f"读取分支失败：{error}")
     branches = []
     for line in re.split(r"\r?\n", output):
-        value = (line.split("\t")[1] if "\t" in line else "") if source_type == "remote" else line.strip()
-        value = re.sub(r"^refs/heads/", "", value).strip()
+        raw = line.strip()
+        if not raw:
+            continue
+        if source_type == "remote":
+            value = raw.split("\t")[1] if "\t" in raw else ""
+            value = re.sub(r"^refs/heads/", "", value).strip()
+        elif raw.startswith("refs/heads/"):
+            value = raw[len("refs/heads/"):]
+        elif raw.startswith("refs/remotes/"):
+            rest = raw[len("refs/remotes/"):]
+            value = rest.split("/", 1)[1] if "/" in rest else ""
+            if value == "HEAD":
+                value = ""
+        else:
+            value = ""
         if value:
             branches.append(value)
     rank = lambda value: 0 if value == "master" else 1 if value == "main" else 2
     branches.sort(key=lambda value: (rank(value), value.lower()))
-    return _unique(branches, 100)
+    return _unique(branches, None)
 
 
 def repository_memory_parts(repository, unit_name):

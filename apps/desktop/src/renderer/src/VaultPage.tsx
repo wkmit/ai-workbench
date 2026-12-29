@@ -1,9 +1,11 @@
-import { Check, ChevronLeft, ChevronRight, Copy, Download, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Copy, Database, Download, ExternalLink, Eye, EyeOff, Globe, KeyRound, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { normalizeVaultEntryType, VAULT_ENTRY_TYPE_LABELS, VAULT_ENTRY_TYPES } from '../../shared/types'
 import type {
   BootstrapData,
   ProjectEnvironment,
   VaultEntry,
+  VaultEntryType,
   VaultAudit,
   VaultFillStatus
 } from '../../shared/types'
@@ -15,6 +17,18 @@ interface Props {
 }
 
 const ENV_KINDS = ['本地', '测试', '预发', '生产', '其他']
+
+function vaultTypeLabel(type: string): string {
+  return VAULT_ENTRY_TYPE_LABELS[normalizeVaultEntryType(type)]
+}
+
+interface VaultSiteGroup {
+  key: string
+  site: string
+  url: string
+  type: VaultEntryType
+  entries: VaultEntry[]
+}
 
 function formatVaultAuditTime(value: string): string {
   const date = new Date(value)
@@ -42,6 +56,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
   const [entryFormMode, setEntryFormMode] = useState<'create' | 'edit' | null>(null)
   const [editingEntryId, setEditingEntryId] = useState('')
   const [entryEnvId, setEntryEnvId] = useState('')
+  const [entryType, setEntryType] = useState<VaultEntryType>('website')
   const [entrySite, setEntrySite] = useState('')
   const [entryUrl, setEntryUrl] = useState('')
   const [entryUsername, setEntryUsername] = useState('')
@@ -63,6 +78,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
   const auditRequestRef = useRef(0)
   const [fillStatus, setFillStatus] = useState<VaultFillStatus | null>(null)
   const [fillBusy, setFillBusy] = useState(false)
+  const [openingId, setOpeningId] = useState('')
 
   const loadAudit = async (page = auditPage, pageSize = auditPageSize): Promise<void> => {
     const requestId = ++auditRequestRef.current
@@ -106,6 +122,25 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
   const visibleEntries = entries.filter((entry) => entry.environmentId === selectedEnvId)
   const selectedEntry = entries.find((entry) => entry.id === selectedEntryId) || null
   const selectedEnv = environments.find((env) => env.id === selectedEnvId) || null
+  const siteGroups: VaultSiteGroup[] = (() => {
+    const groups = new Map<string, VaultSiteGroup>()
+    for (const entry of visibleEntries) {
+      const key = `${entry.site}\u0000${entry.url}`
+      const existing = groups.get(key)
+      if (existing) {
+        existing.entries.push(entry)
+      } else {
+        groups.set(key, {
+          key,
+          site: entry.site,
+          url: entry.url,
+          type: normalizeVaultEntryType(entry.type),
+          entries: [entry]
+        })
+      }
+    }
+    return Array.from(groups.values())
+  })()
 
   const selectEnvironment = (envId: string): void => {
     setSelectedEnvId(envId)
@@ -183,18 +218,19 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
     }
   }
 
-  const beginCreateEntry = (): void => {
+  const beginCreateEntry = (prefill: { environmentId?: string; site?: string; url?: string; type?: VaultEntryType } = {}): void => {
     setEntryFormMode('create')
     setEditingEntryId('')
-    setEntryEnvId(selectedEnvId)
-    setEntrySite('')
-    setEntryUrl('')
+    setEntryEnvId(prefill.environmentId || selectedEnvId)
+    setEntryType(prefill.type || 'website')
+    setEntrySite(prefill.site || '')
+    setEntryUrl(prefill.url || '')
     setEntryUsername('')
     setEntryPassword('')
     setEntryNote('')
     setEntryAllowReveal(true)
     setEntryAllowCopy(true)
-    setEntryAllowAutoFill(false)
+    setEntryAllowAutoFill((prefill.type || 'website') === 'website')
     setEntryAllowedDomains('')
     setError('')
     setMessage('')
@@ -204,6 +240,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
     setEntryFormMode('edit')
     setEditingEntryId(entry.id)
     setEntryEnvId(entry.environmentId)
+    setEntryType(normalizeVaultEntryType(entry.type))
     setEntrySite(entry.site)
     setEntryUrl(entry.url)
     setEntryUsername(entry.username)
@@ -226,13 +263,14 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
       if (entryFormMode === 'edit' && editingEntryId) {
         const next = await window.workbench.vault.update(editingEntryId, {
           environmentId: entryEnvId,
+          type: entryType,
           site: entrySite.trim(),
           url: entryUrl.trim(),
           username: entryUsername.trim(),
           note: entryNote.trim(),
           allowReveal: entryAllowReveal,
           allowCopy: entryAllowCopy,
-          allowAutoFill: entryAllowAutoFill,
+          allowAutoFill: entryType === 'website' && entryAllowAutoFill,
           allowedDomains: entryAllowedDomains.split('\n').map((item) => item.trim()).filter(Boolean),
           password: entryPassword.trim() || undefined
         })
@@ -244,6 +282,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
         if (!entryPassword.trim()) throw new Error('密码不能为空')
         const created = await window.workbench.vault.create({
           environmentId: entryEnvId,
+          type: entryType,
           site: entrySite.trim(),
           url: entryUrl.trim(),
           username: entryUsername.trim(),
@@ -251,7 +290,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
           note: entryNote.trim(),
           allowReveal: entryAllowReveal,
           allowCopy: entryAllowCopy,
-          allowAutoFill: entryAllowAutoFill,
+          allowAutoFill: entryType === 'website' && entryAllowAutoFill,
           allowedDomains: entryAllowedDomains.split('\n').map((item) => item.trim()).filter(Boolean)
         })
         setEntries((current) => [...current, created])
@@ -305,6 +344,40 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
       setRevealedPassword(password)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '读取密码失败')
+    }
+  }
+
+  const openEntryUrl = async (entry: VaultEntry): Promise<void> => {
+    if (openingId) return
+    if (normalizeVaultEntryType(entry.type) !== 'website') {
+      setError('仅网站类型凭据支持打开网址')
+      return
+    }
+    if (!entry.url.trim()) {
+      setError('请先填写网址')
+      return
+    }
+    setOpeningId(entry.id)
+    setError('')
+    setMessage('')
+    try {
+      const result = await window.workbench.vault.openUrl(entry.id)
+      if (result.autoFill) {
+        setMessage(`已打开网址，命中账号「${entry.username || entry.site}」的自动填充请求；浏览器扩展会在页面加载后填入该用户的账号与密码。若未填充，请确认扩展已加载并配置了当前服务地址与访问令牌。`)
+      } else if (result.reason === 'auto-fill-disabled') {
+        setMessage('已打开网址；该条目未开启「允许浏览器自动填充」，未自动填充密码。')
+      } else if (result.reason === 'fill-service-stopped') {
+        setMessage('已打开网址；本地填充服务未启动，未自动填充。请先启动填充服务并在浏览器扩展中配置服务地址与令牌。')
+      } else if (result.reason === 'fill-intent-failed') {
+        setMessage('已打开网址；自动填充请求未准备成功，请检查条目的自动填充域名设置后重试。')
+      } else {
+        setMessage('已打开网址')
+      }
+      void loadAudit(1, auditPageSize)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '打开网址失败')
+    } finally {
+      setOpeningId('')
     }
   }
 
@@ -410,13 +483,13 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
         <div>
           <div className="eyebrow">SECURE VAULT</div>
           <h1>密码箱</h1>
-          <p className="subtle">按项目与环境管理访问凭据。密码通过系统安全存储加密后保存到本地 SQLite，列表不返回明文。</p>
+          <p className="subtle">按项目、环境与站点管理访问凭据；同一站点可保存多个用户，网站类型可在默认浏览器打开并自动填充所选用户密码。密码通过系统安全存储加密后保存到本地 SQLite，列表不返回明文。</p>
         </div>
         <div className="head-actions">
           <button className="btn" type="button" disabled={busy} onClick={() => void importVault()}><Upload size={14} /> 导入</button>
           <button className="btn" type="button" disabled={busy} onClick={() => void exportVault()}><Download size={14} /> 导出</button>
           <button className="btn" type="button" onClick={beginCreateEnv}><Plus size={14} /> 新建环境</button>
-          <button className="btn primary" type="button" onClick={beginCreateEntry} disabled={!environments.length}>
+          <button className="btn primary" type="button" onClick={() => beginCreateEntry()} disabled={!environments.length}>
             <Plus size={15} /> 新建密码条目
           </button>
           <span className="tag navy">{entries.length} 个条目</span>
@@ -467,7 +540,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
         size="lg"
         onClose={() => setEntryFormMode(null)}
       >
-          <div className="vault-form-grid">
+          <div className="vault-form-grid is-entry">
             <label className="form-field">
               <span>站点名称</span>
               <input value={entrySite} onChange={(event) => setEntrySite(event.target.value)} placeholder="例如：客户管理后台" />
@@ -479,8 +552,27 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
               </select>
             </label>
             <label className="form-field">
-              <span>网址</span>
-              <input value={entryUrl} onChange={(event) => setEntryUrl(event.target.value)} placeholder="https://..." />
+              <span>类型</span>
+              <select
+                value={entryType}
+                onChange={(event) => {
+                  const nextType = normalizeVaultEntryType(event.target.value)
+                  setEntryType(nextType)
+                  if (nextType !== 'website') setEntryAllowAutoFill(false)
+                }}
+              >
+                {VAULT_ENTRY_TYPES.map((type) => (
+                  <option key={type} value={type}>{VAULT_ENTRY_TYPE_LABELS[type]}</option>
+                ))}
+              </select>
+            </label>
+            <label className="form-field">
+              <span>{entryType === 'website' ? '网址' : '连接地址'}</span>
+              <input
+                value={entryUrl}
+                onChange={(event) => setEntryUrl(event.target.value)}
+                placeholder={entryType === 'website' ? 'https://...' : '例如 mysql://host:3306/db'}
+              />
             </label>
             <label className="form-field">
               <span>账号</span>
@@ -507,10 +599,11 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
                 <span>允许复制密码</span>
               </label>
               <label className="vault-check">
-                <input type="checkbox" checked={entryAllowAutoFill} onChange={(event) => setEntryAllowAutoFill(event.target.checked)} />
-                <span>允许浏览器自动填充</span>
+                <input type="checkbox" checked={entryType === 'website' && entryAllowAutoFill} disabled={entryType !== 'website'} onChange={(event) => setEntryAllowAutoFill(event.target.checked)} />
+                <span>允许浏览器自动填充{entryType !== 'website' ? '（仅网站类型）' : ''}</span>
               </label>
             </div>
+            <div className="vault-permission-hint">仅「网站」类型支持打开网址与浏览器自动填充；数据库、SSH 等类型仅保存连接凭据。</div>
             <label className="form-field vault-form-wide">
               <span>允许自动填充的域名（每行一个，支持 *.example.com；留空则使用站点网址域名）</span>
               <textarea
@@ -521,7 +614,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
               />
             </label>
             <div className="vault-form-foot">
-              <span>密码会先加密，再写入 SQLite；查看、复制与自动填充分别受权限控制。</span>
+              <span>密码会先加密，再写入 SQLite；同一站点可保存多个用户，查看、复制与自动填充分别受权限控制。</span>
               <button className="btn primary" type="button" disabled={busy || !entrySite.trim() || !entryEnvId} onClick={() => void saveEntry()}>
                 {busy ? <RefreshCw size={15} className="spin" /> : <Check size={15} />}
                 {entryFormMode === 'edit' ? '保存条目' : '创建条目'}
@@ -539,7 +632,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
           <div>
             <div className="eyebrow">LOCAL SECURE FILL SERVICE</div>
             <h3>本地安全填充服务</h3>
-            <p>只监听 127.0.0.1，浏览器扩展通过临时令牌请求当前项目、允许自动填充且匹配域名的凭据。</p>
+            <p>只监听 127.0.0.1，浏览器扩展通过临时令牌读取当前项目、允许自动填充且匹配域名的网站凭据；在条目上点击「打开网址」时登记一次性填充请求。</p>
           </div>
           <span className={`tag ${fillStatus?.running ? 'green' : 'gray'}`}>{fillStatus?.running ? '运行中' : '未启动'}</span>
         </div>
@@ -581,7 +674,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
               {fillBusy ? <RefreshCw size={14} className="spin" /> : null} 启动填充服务
             </button>
           )}
-          <span className="vault-fill-hint">扩展需要 Chrome / Edge 开发者模式加载，详细步骤见扩展目录 README。</span>
+          <span className="vault-fill-hint">扩展需要 Chrome / Edge 开发者模式加载并保存服务地址与令牌；之后在条目上点击「打开网址」即可自动填充所选用户密码，步骤见扩展目录 README。</span>
         </div>
       </section>
 
@@ -614,32 +707,70 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
           <div className="vault-side-head">
             <div>
               <div className="eyebrow">CREDENTIALS · {selectedEnv?.name || '未选择环境'}</div>
-              <h3>密码条目</h3>
+              <h3>站点与用户</h3>
             </div>
-            <span className="tag gray">{visibleEntries.length}</span>
+            <span className="tag gray">{siteGroups.length} 站点 · {visibleEntries.length} 用户</span>
           </div>
-          <div className="vault-entry-list">
-            {visibleEntries.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                className={`vault-entry-row ${entry.id === selectedEntryId ? 'active' : ''}`}
-                onClick={() => {
-                  setSelectedEntryId(entry.id)
-                  setRevealedId('')
-                  setRevealedPassword('')
-                }}
-              >
-                <span className="vault-entry-icon"><KeyRound size={15} /></span>
-                <span className="vault-entry-copy">
-                  <strong>{entry.site}</strong>
-                  <small>{entry.username || '未填写账号'} · {entry.strength}</small>
-                </span>
-              </button>
+          <div className="vault-site-list">
+            {siteGroups.map((group) => (
+              <div className="vault-site-group" key={group.key}>
+                <div className="vault-site-head">
+                  <span className="vault-site-icon">
+                    {group.type === 'website' ? <Globe size={13} /> : <Database size={13} />}
+                  </span>
+                  <span className="vault-site-copy">
+                    <strong title={group.site}>{group.site}</strong>
+                    <small title={group.url}>{group.url || '未填写网址'}</small>
+                  </span>
+                  <span className="tag navy">{vaultTypeLabel(group.type)}</span>
+                  <button
+                    className="icon-btn"
+                    type="button"
+                    title="为该站点添加用户"
+                    onClick={() => beginCreateEntry({ environmentId: selectedEnvId, site: group.site, url: group.url, type: group.type })}
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+                <div className="vault-site-users">
+                  {group.entries.map((entry) => (
+                    <div className={`vault-user-row ${entry.id === selectedEntryId ? 'active' : ''}`} key={entry.id}>
+                      <button
+                        type="button"
+                        className="vault-user-main"
+                        onClick={() => {
+                          setSelectedEntryId(entry.id)
+                          setRevealedId('')
+                          setRevealedPassword('')
+                          setError('')
+                          setMessage('')
+                        }}
+                      >
+                        <span className="vault-user-avatar"><KeyRound size={12} /></span>
+                        <span className="vault-user-copy">
+                          <strong>{entry.username || '未填写账号'}</strong>
+                          <small>{vaultTypeLabel(entry.type)} · {entry.strength} · {entry.allowAutoFill ? '自动填充已开启' : '仅查看/复制'}</small>
+                        </span>
+                      </button>
+                      {normalizeVaultEntryType(entry.type) === 'website' ? (
+                        <button
+                          className="icon-btn"
+                          type="button"
+                          title={entry.allowAutoFill ? '打开网址并自动填充该用户密码' : '打开网址（未开启自动填充）'}
+                          disabled={!entry.url.trim() || openingId === entry.id}
+                          onClick={() => void openEntryUrl(entry)}
+                        >
+                          {openingId === entry.id ? <RefreshCw size={12} className="spin" /> : <ExternalLink size={12} />}
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
             ))}
             {visibleEntries.length === 0 ? <div className="empty-state">当前环境还没有密码条目</div> : null}
           </div>
-          <div className="vault-side-note">同一环境、同一地址可以保存多个账号；条目只在本地保存。</div>
+          <div className="vault-side-note">同一站点可保存多个用户；选择某个用户后点击「打开网址」或右侧主按钮，会在默认浏览器打开并尝试自动填充该用户密码。条目只在本地保存。</div>
         </section>
 
         <section className="vault-detail panel">
@@ -652,6 +783,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
                   <p>{selectedEntry.note || '本地保存的访问凭据'}</p>
                 </div>
                 <div className="vault-detail-tags">
+                  <span className={`tag ${normalizeVaultEntryType(selectedEntry.type) === 'website' ? 'navy' : 'gray'}`}>{vaultTypeLabel(selectedEntry.type)}</span>
                   <span className={`tag ${selectedEntry.strength === '强' ? 'green' : selectedEntry.strength === '中' ? 'orange' : 'gray'}`}>密码强度 {selectedEntry.strength}</span>
                   <span className="tag navy">{selectedEnv?.name || '未知环境'}</span>
                   {selectedEntry.passwordUpdatedAt && Date.now() - new Date(selectedEntry.passwordUpdatedAt).getTime() > 90 * 86400000 ? (
@@ -670,7 +802,7 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
                   <strong>{selectedEntry.site}</strong>
                 </div>
                 <div className="credential-cell">
-                  <span>网址</span>
+                  <span>{normalizeVaultEntryType(selectedEntry.type) === 'website' ? '网址' : '连接地址'}</span>
                   <strong>{selectedEntry.url || '未填写'}</strong>
                 </div>
                 <div className="credential-cell wide">
@@ -704,8 +836,27 @@ export default function VaultPage({ bootstrap, onRefresh }: Props): React.JSX.El
                 </div>
               </div>
               <div className="vault-detail-actions">
-                <button className="btn primary" type="button" onClick={() => beginEditEntry(selectedEntry)}><Pencil size={14} /> 编辑条目</button>
+                {normalizeVaultEntryType(selectedEntry.type) === 'website' ? (
+                  <button
+                    className="btn primary"
+                    type="button"
+                    disabled={!selectedEntry.url.trim() || openingId === selectedEntry.id || busy}
+                    onClick={() => void openEntryUrl(selectedEntry)}
+                  >
+                    {openingId === selectedEntry.id ? <RefreshCw size={14} className="spin" /> : <ExternalLink size={14} />} 打开网址
+                  </button>
+                ) : null}
+                <button className={`btn ${normalizeVaultEntryType(selectedEntry.type) === 'website' ? '' : 'primary'}`} type="button" onClick={() => beginEditEntry(selectedEntry)}><Pencil size={14} /> 编辑条目</button>
                 <button className="btn danger" type="button" disabled={busy} onClick={() => void deleteEntry()}><Trash2 size={14} /> 删除条目</button>
+                {normalizeVaultEntryType(selectedEntry.type) === 'website' ? (
+                  !selectedEntry.url.trim()
+                    ? <span className="vault-open-hint">请先编辑并填写网址</span>
+                    : !selectedEntry.allowAutoFill
+                      ? <span className="vault-open-hint">未开启「允许浏览器自动填充」时，打开网址不会自动填入账号密码</span>
+                      : <span className="vault-open-hint">浏览器扩展自动填充需已加载并配置当前填充服务地址与访问令牌</span>
+                ) : (
+                  <span className="vault-open-hint">仅网站类型支持打开网址，数据库/SSH 等类型仅保存凭据</span>
+                )}
               </div>
               <div className="security-note">
                 <strong>安全边界：</strong>密码使用系统安全存储（Windows DPAPI / macOS Keychain）加密后保存。查看、复制与浏览器自动填充分别受条目权限控制；填充服务只监听 127.0.0.1，并要求临时令牌。

@@ -1,6 +1,6 @@
 import { ArrowLeft, Check, Code2, Download, GitBranch, Pencil, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
-import type { BootstrapData, CodeRepository, CodeRepositoryLoadJob, CodeRepositoryUpdatePreview } from '../../shared/types'
+import { useEffect, useRef, useState } from 'react'
+import type { BootstrapData, BusinessUnit, CodeRepository, CodeRepositoryLoadJob, CodeRepositoryUpdatePreview, ProjectSummary } from '../../shared/types'
 import DropdownSelect from './DropdownSelect'
 import Modal from './Modal'
 
@@ -11,13 +11,18 @@ interface Props {
 
 type CodeView = 'list' | 'form' | 'detail'
 
+interface RepositoryBindingDraft {
+  projectId: string
+  businessUnitId: string
+  branch: string
+}
+
 interface RepositoryFormState {
   name: string
   moduleName: string
   sourceType: 'local' | 'remote'
   source: string
-  branch: string
-  unitIds: string[]
+  bindings: RepositoryBindingDraft[]
   description: string
   enabled: boolean
 }
@@ -30,8 +35,7 @@ function emptyForm(overrides: Partial<RepositoryFormState> = {}): RepositoryForm
     moduleName: '',
     sourceType: 'remote',
     source: '',
-    branch: '',
-    unitIds: [],
+    bindings: [],
     description: '',
     enabled: true,
     ...overrides
@@ -56,6 +60,7 @@ function sourceAddress(repository: CodeRepository): string {
 export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Element {
   const project = bootstrap.project!
   const units = bootstrap.businessUnits
+  const projects: ProjectSummary[] = bootstrap.projects
   const [repositories, setRepositories] = useState<CodeRepository[]>([])
   const [view, setView] = useState<CodeView>('list')
   const [selectedId, setSelectedId] = useState('')
@@ -63,6 +68,11 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   const [unitFilter, setUnitFilter] = useState('all')
   const [form, setForm] = useState<RepositoryFormState>(() => emptyForm())
   const [branches, setBranches] = useState<string[]>([])
+  const [branchFilter, setBranchFilter] = useState('')
+  const [branchPickerOpen, setBranchPickerOpen] = useState(false)
+  const [branchPickerTarget, setBranchPickerTarget] = useState<number | null>(null)
+  const [projectUnits, setProjectUnits] = useState<Record<string, BusinessUnit[]>>({ [project.id]: units })
+  const loadedProjectUnitsRef = useRef<Set<string>>(new Set([project.id]))
   const [loadingRepositories, setLoadingRepositories] = useState(true)
   const [loadingBranches, setLoadingBranches] = useState(false)
   const [savingConfig, setSavingConfig] = useState(false)
@@ -71,6 +81,17 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   const [updatePreview, setUpdatePreview] = useState<CodeRepositoryUpdatePreview | null>(null)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+
+  const ensureProjectUnits = async (projectId: string): Promise<void> => {
+    if (!projectId || loadedProjectUnitsRef.current.has(projectId)) return
+    loadedProjectUnitsRef.current.add(projectId)
+    try {
+      const list = await window.workbench.projects.businessUnits(projectId)
+      setProjectUnits((current) => ({ ...current, [projectId]: list }))
+    } catch {
+      loadedProjectUnitsRef.current.delete(projectId)
+    }
+  }
 
   const refreshRepositories = async (): Promise<CodeRepository[]> => {
     const list = await window.workbench.memory.listRepositories()
@@ -97,9 +118,22 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   }, [repositories, selectedId, view])
 
   useEffect(() => {
-    if (unitFilter === 'all' || unitFilter === 'project') return
+    if (unitFilter === 'all') return
     if (!units.some((unit) => unit.id === unitFilter)) setUnitFilter('all')
   }, [units, unitFilter])
+
+  useEffect(() => {
+    setProjectUnits((current) => ({ ...current, [project.id]: units }))
+    loadedProjectUnitsRef.current.add(project.id)
+  }, [project.id, units])
+
+  useEffect(() => {
+    for (const repository of repositories) {
+      for (const binding of repository.bindings) {
+        void ensureProjectUnits(binding.projectId)
+      }
+    }
+  }, [repositories])
 
   useEffect(() => {
     let cancelled = false
@@ -135,29 +169,56 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   }, [loadJob?.running])
 
   const selectedRepository = repositories.find((repo) => repo.id === selectedId) || null
-  const projectLevelCount = repositories.filter((repo) => repo.businessUnitIds.length === 0).length
+  const selectedRepositoryIndex = selectedRepository?.index
+    || selectedRepository?.bindings.find((binding) => binding.index)?.index
   const coveredUnitCount = units.filter((unit) => repositories.some((repo) => repo.businessUnitIds.includes(unit.id))).length
   const filteredRepositories = repositories.filter((repo) => {
     if (unitFilter === 'all') return true
-    if (unitFilter === 'project') return repo.businessUnitIds.length === 0
     return repo.businessUnitIds.includes(unitFilter)
   })
-  const filterUnit = unitFilter !== 'all' && unitFilter !== 'project' ? units.find((unit) => unit.id === unitFilter) : null
-  const filterLabel = unitFilter === 'project' ? '全项目' : filterUnit?.name || ''
+  const filterUnit = unitFilter !== 'all' ? units.find((unit) => unit.id === unitFilter) : null
+  const filterLabel = filterUnit?.name || ''
+  const branchPickerBinding = branchPickerTarget !== null ? form.bindings[branchPickerTarget] || null : null
+  const currentProjectBindings = (repository: CodeRepository): CodeRepository['bindings'] =>
+    repository.bindings.filter((binding) => binding.projectId === project.id)
+  const projectNameOf = (projectId: string): string => projects.find((item) => item.id === projectId)?.name || projectId
+  const unitNameOf = (projectId: string, unitId: string): string =>
+    (projectUnits[projectId] || (projectId === project.id ? units : [])).find((item) => item.id === unitId)?.name || unitId
   const isRepositoryLoading = (id: string): boolean => Boolean(
     loadJob?.running && (loadJob.currentRepositoryId === id || loadJob.queuedRepositoryIds.includes(id))
   )
-  const pendingRepositories = repositories.filter((repo) => repo.enabled && !repo.index && !isRepositoryLoading(repo.id))
+  const pendingRepositories = repositories.filter((repo) =>
+    repo.enabled && currentProjectBindings(repo).some((binding) => !binding.index) && !isRepositoryLoading(repo.id))
   const unitRepositoryCount = (unitId: string): number => repositories.filter((repo) => repo.businessUnitIds.includes(unitId)).length
   const editingRepository = editingId ? repositories.find((repo) => repo.id === editingId) || null : null
+  const filteredBranches = branchFilter.trim()
+    ? branches.filter((item) => item.toLowerCase().includes(branchFilter.trim().toLowerCase()))
+    : branches
+
+  const openBranchPicker = (index: number): void => {
+    if (!branches.length) {
+      setError('请先点击「读取分支」获取分支列表')
+      return
+    }
+    setBranchFilter('')
+    setBranchPickerTarget(index)
+    setBranchPickerOpen(true)
+  }
+
+  const closeBranchPicker = (): void => {
+    setBranchPickerOpen(false)
+    setBranchPickerTarget(null)
+  }
 
   const openNew = (): void => {
     setMessage('')
     setError('')
     setEditingId('')
     setBranches([])
+    setBranchFilter('')
+    closeBranchPicker()
     const prefillUnitId = unitFilter !== 'all' && unitFilter !== 'project' ? unitFilter : ''
-    setForm(emptyForm({ unitIds: prefillUnitId ? [prefillUnitId] : [] }))
+    setForm(emptyForm({ bindings: [{ projectId: project.id, businessUnitId: prefillUnitId, branch: '' }] }))
     setView('form')
   }
 
@@ -166,16 +227,20 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
     setError('')
     setEditingId(repository.id)
     setBranches([])
+    setBranchFilter('')
+    closeBranchPicker()
     setForm(emptyForm({
       name: repository.name,
       moduleName: repository.module || '',
       sourceType: repository.sourceType,
       source: sourceAddress(repository),
-      branch: repository.branch || '',
-      unitIds: [...repository.businessUnitIds],
+      bindings: repository.bindings.map((binding) => ({
+        projectId: binding.projectId, businessUnitId: binding.businessUnitId, branch: binding.branch
+      })),
       description: repository.description || '',
       enabled: repository.enabled
     }))
+    for (const binding of repository.bindings) void ensureProjectUnits(binding.projectId)
     setView('form')
   }
 
@@ -189,15 +254,36 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   const cancelForm = (): void => {
     setError('')
     setBranches([])
+    setBranchFilter('')
+    closeBranchPicker()
     setView(editingRepository ? 'detail' : 'list')
   }
 
-  const toggleUnit = (unitId: string): void => {
+  const updateBinding = (index: number, patch: Partial<RepositoryBindingDraft>): void => {
     setForm((current) => {
-      const selected = current.unitIds.includes(unitId)
-      const nextIds = selected ? current.unitIds.filter((id) => id !== unitId) : [...current.unitIds, unitId]
-      return { ...current, unitIds: units.filter((unit) => nextIds.includes(unit.id)).map((unit) => unit.id) }
+      return {
+        ...current,
+        bindings: current.bindings.map((binding, currentIndex) =>
+          currentIndex === index ? { ...binding, ...patch } : binding)
+      }
     })
+  }
+
+  const changeBindingProject = (index: number, projectId: string): void => {
+    updateBinding(index, { projectId, businessUnitId: '' })
+    void ensureProjectUnits(projectId)
+  }
+
+  const addBinding = (): void => {
+    setForm((current) => ({
+      ...current,
+      bindings: [...current.bindings, { projectId: project.id, businessUnitId: '', branch: '' }]
+    }))
+  }
+
+  const removeBinding = (index: number): void => {
+    setForm((current) => ({ ...current, bindings: current.bindings.filter((_, currentIndex) => currentIndex !== index) }))
+    if (branchPickerOpen) closeBranchPicker()
   }
 
   const readBranches = async (): Promise<void> => {
@@ -208,11 +294,16 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
     setLoadingBranches(true)
     setError('')
     setMessage('')
+    closeBranchPicker()
     try {
       const list = await window.workbench.memory.branches({ sourceType: form.sourceType, source: form.source.trim() })
       setBranches(list)
-      if (list.length && !form.branch.trim()) setForm((current) => current.branch.trim() ? current : { ...current, branch: list[0] })
-      setMessage(list.length ? `已读取 ${list.length} 个分支` : '未读取到分支列表，可留空使用仓库默认分支')
+      setBranchFilter('')
+      if (list.length) {
+        setMessage(`已读取 ${list.length} 个分支，请在下方关联行点击「选择分支」`)
+      } else {
+        setMessage('未读取到分支列表，请检查代码来源或稍后重试')
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '读取分支失败')
     } finally {
@@ -229,16 +320,26 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
     setError('')
     setMessage('')
     try {
+      const bindings = form.bindings.map((binding) => ({
+        projectId: binding.projectId.trim(),
+        businessUnitId: binding.businessUnitId.trim(),
+        branch: binding.branch.trim()
+      }))
+      if (!bindings.length) throw new Error('请至少添加一个项目与业务单元的关联')
+      for (const binding of bindings) {
+        if (!binding.projectId) throw new Error('请选择关联项目')
+        if (!binding.businessUnitId) throw new Error('请选择业务单元')
+        if (!binding.branch) throw new Error('请为每个业务单元选择分支')
+      }
       const input = {
         name: form.name.trim() || undefined,
         module: form.moduleName.trim(),
         sourceType: form.sourceType,
         path: form.sourceType === 'local' ? form.source.trim() : undefined,
         remoteUrl: form.sourceType === 'remote' ? form.source.trim() : undefined,
-        branch: form.branch.trim(),
         description: form.description.trim(),
         enabled: form.enabled,
-        businessUnitIds: units.filter((unit) => form.unitIds.includes(unit.id)).map((unit) => unit.id)
+        bindings
       }
       const saved = editingId
         ? await window.workbench.memory.updateRepository(editingId, input)
@@ -250,6 +351,8 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
       setUnitFilter('all')
       setEditingId('')
       setBranches([])
+      setBranchFilter('')
+      closeBranchPicker()
       setMessage(editingId
         ? '代码库配置已更新，项目记忆、版本记忆与《代码库理解》文档已刷新。'
         : '代码库已添加。点击该行的「加载记忆」即可在后台解析，不影响继续使用其他页面。')
@@ -348,10 +451,10 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
   const pageEyebrow = view === 'list' ? 'CODE LIBRARY' : view === 'form' ? (editingId ? 'EDIT CODE REPOSITORY' : 'NEW CODE REPOSITORY') : 'CODE DETAIL'
   const pageSubtitle = view === 'list'
     ? repositories.length
-      ? `当前项目：${project.name}。共 ${repositories.length} 个代码库${coveredUnitCount ? `，覆盖 ${coveredUnitCount} 个业务单元` : ''}${projectLevelCount ? `，含 ${projectLevelCount} 个全项目通用代码库` : ''}。`
+      ? `当前项目：${project.name}。共 ${repositories.length} 个代码库${coveredUnitCount ? `，覆盖 ${coveredUnitCount} 个业务单元` : ''}。`
       : `当前项目：${project.name}。同一个项目、同一个业务单元都可以关联多个代码库，例如前端、后端、App 端或不同模块。`
     : view === 'form'
-      ? `当前项目：${project.name}。${editingId ? '修改代码库的名称、来源、分支与关联业务单元；保存后自动刷新项目记忆与理解文档。' : '每次添加一个代码库，可为它指定一个或多个业务单元，不指定则为全项目通用代码库。'}`
+      ? `当前项目：${project.name}。${editingId ? '修改代码库的名称、来源以及各项目/业务单元对应的分支；保存后自动刷新项目记忆与理解文档。' : '配置代码库来源后，选择项目、业务单元并为其指定必填分支。'}`
       : `当前项目：${project.name}。查看已有功能、核心设计、核心流程与前端约束。`
 
   return (
@@ -379,7 +482,7 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
               {selectedRepository ? (
                 <>
                   <button className="btn" type="button" onClick={() => openEdit(selectedRepository)}><Pencil size={14} /> 编辑配置</button>
-                  {selectedRepository.index ? (
+                  {selectedRepositoryIndex ? (
                     <button className="btn primary" type="button" disabled={updatingId === selectedRepository.id || !selectedRepository.enabled} onClick={() => void beginUpdate(selectedRepository)}>
                       {updatingId === selectedRepository.id ? <RefreshCw size={14} className="spin" /> : <RefreshCw size={14} />} 更新
                     </button>
@@ -417,7 +520,7 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
               <div>
                 <div className="eyebrow">PROJECT REPOSITORIES</div>
                 <h3>当前项目的代码库</h3>
-                <p>同一业务单元可关联多个代码库；一个代码库也可服务多个业务单元，未选择业务单元时表示全项目可用。</p>
+                <p>同一业务单元可关联多个代码库；一个代码库可关联多个项目与业务单元，每条关联都必须选择对应分支。</p>
               </div>
               <div className="code-list-head-tools">
                 {pendingRepositories.length ? (
@@ -432,9 +535,6 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
             <div className="code-scope-bar" role="group" aria-label="按业务单元筛选代码库">
               <button type="button" className={`code-scope-chip ${unitFilter === 'all' ? 'is-active' : ''}`} aria-pressed={unitFilter === 'all'} onClick={() => setUnitFilter('all')}>
                 全部 <span>{repositories.length}</span>
-              </button>
-              <button type="button" className={`code-scope-chip ${unitFilter === 'project' ? 'is-active' : ''}`} aria-pressed={unitFilter === 'project'} onClick={() => setUnitFilter('project')}>
-                全项目 <span>{projectLevelCount}</span>
               </button>
               {units.map((unit) => (
                 <button
@@ -461,7 +561,11 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
               </div>
               {filteredRepositories.map((repository) => {
                 const loading = isRepositoryLoading(repository.id)
-                const unitNames = repository.businessUnitIds.map((id) => units.find((unit) => unit.id === id)?.name || '未知业务单元')
+                const projectBindings = currentProjectBindings(repository)
+                const unitNames = projectBindings.map((binding) => `${unitNameOf(binding.projectId, binding.businessUnitId)} · ${binding.branch || '未配置分支'}`)
+                const branchLabels = Array.from(new Set(projectBindings.map((binding) => binding.branch).filter(Boolean)))
+                const hasIndex = projectBindings.some((binding) => Boolean(binding.index))
+                const allIndexed = projectBindings.length > 0 && projectBindings.every((binding) => Boolean(binding.index))
                 return (
                   <div className={`code-list-row ${repository.enabled ? '' : 'is-disabled'}`} key={repository.id}>
                     <div className="code-repo-cell">
@@ -471,8 +575,8 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                       </div>
                       <div className="code-repo-badges">
                         {repository.module ? <span className="tag purple">{repository.module}</span> : null}
-                        <span className={`tag ${!repository.enabled ? 'orange' : repository.index ? 'green' : 'orange'}`}>
-                          {!repository.enabled ? '已停用' : repository.index ? '已解析' : '待加载'}
+                        <span className={`tag ${!repository.enabled ? 'orange' : allIndexed ? 'green' : 'orange'}`}>
+                          {!repository.enabled ? '已停用' : allIndexed ? '已解析' : '待加载'}
                         </span>
                       </div>
                     </div>
@@ -480,17 +584,17 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                     <div className="code-unit-tags">
                       {unitNames.length
                         ? unitNames.map((name, index) => <span className="tag gray" key={`${repository.id}-unit-${index}`}>{name}</span>)
-                        : <span className="tag navy">全项目</span>}
+                        : <span className="tag gray">当前项目未关联</span>}
                     </div>
-                    <span className="code-list-branch" title={repository.branch || '默认分支'}>
+                    <span className="code-list-branch" title={branchLabels.join('、') || '未配置分支'}>
                       <GitBranch size={12} />
-                      <span className="code-list-branch-name">{repository.branch || '默认分支'}</span>
+                      <span className="code-list-branch-name">{branchLabels.length ? branchLabels.join('、') : '未配置分支'}</span>
                     </span>
                     <span className="code-list-time">{formatLoadedAt(repository.lastIndexedAt)}</span>
                     <div className="code-list-actions">
                       <button className="btn tiny" type="button" onClick={() => openDetail(repository)}>详情</button>
                       <button className="icon-btn" type="button" title="编辑配置" aria-label={`编辑代码库 ${repository.name}`} onClick={() => openEdit(repository)}><Pencil size={13} /></button>
-                      {repository.index ? (
+                      {hasIndex ? (
                         <button
                           className="btn tiny"
                           type="button"
@@ -586,7 +690,7 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                 <span className="code-form-step">02</span>
                 <div>
                   <h4>代码来源</h4>
-                  <p>支持在线 Git 仓库与本地目录。分支留空时使用仓库默认分支；同一仓库只需配置一次，再关联到需要的多个业务单元。</p>
+                  <p>支持在线 Git 仓库与本地目录。同一仓库只需配置一次，可关联多个项目与业务单元；请先读取分支，再在下方为每个业务单元选择对应分支。</p>
                 </div>
               </div>
               <div className="code-source-grid">
@@ -599,7 +703,12 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                       const nextType = value === 'local' ? 'local' : 'remote'
                       if (nextType === form.sourceType) return
                       setBranches([])
-                      setForm((current) => ({ ...current, sourceType: nextType, source: '', branch: '' }))
+                      setBranchFilter('')
+                      closeBranchPicker()
+                      setForm((current) => ({
+                        ...current, sourceType: nextType, source: '',
+                        bindings: current.bindings.map((binding) => ({ ...binding, branch: '' }))
+                      }))
                     }}
                     ariaLabel="代码来源类型"
                   />
@@ -617,83 +726,75 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                   读取分支
                 </button>
               </div>
-              <div className="code-branch-grid">
-                <label className="form-field">
-                  <span>分支 <em>可选</em></span>
-                  <input
-                    value={form.branch}
-                    onChange={(event) => setForm((current) => ({ ...current, branch: event.target.value }))}
-                    placeholder="留空使用默认分支，如 main / master"
-                  />
-                </label>
-                <div className="code-branch-suggestions" aria-live="polite">
-                  {loadingBranches ? (
-                    <span className="code-branch-hint">正在读取分支…</span>
-                  ) : branches.length ? (
-                    branches.map((item) => (
-                      <button
-                        key={item}
-                        type="button"
-                        className={`code-branch-chip ${form.branch.trim() === item ? 'is-active' : ''}`}
-                        onClick={() => setForm((current) => ({ ...current, branch: item }))}
-                      >
-                        <GitBranch size={11} /> {item}
-                      </button>
-                    ))
-                  ) : (
-                    <span className="code-branch-hint">点击「读取分支」可列出远端分支；也可以直接手动输入分支名。</span>
-                  )}
-                </div>
-              </div>
             </div>
 
             <div className="code-form-section">
               <div className="code-form-section-head">
                 <span className="code-form-step">03</span>
                 <div>
-                  <h4>关联业务单元</h4>
-                  <p>可多选。一个业务单元可以关联多个代码库，一个代码库也可以同时服务多个业务单元。</p>
+                  <h4>项目、业务单元与分支</h4>
+                  <p>同一代码库可关联多个项目与业务单元；每个「项目 + 业务单元」必须指定分支，不同业务单元可以选择相同或不同分支。</p>
                 </div>
               </div>
-              <div className="code-unit-picker" role="group" aria-label="选择关联业务单元">
-                <button
-                  type="button"
-                  className={`code-unit-option code-unit-option-all ${form.unitIds.length === 0 ? 'is-selected' : ''}`}
-                  aria-pressed={form.unitIds.length === 0}
-                  onClick={() => setForm((current) => ({ ...current, unitIds: [] }))}
-                >
-                  <span className="code-unit-check">{form.unitIds.length === 0 ? <Check size={13} /> : null}</span>
-                  <span className="code-unit-option-copy">
-                    <strong>全项目通用</strong>
-                    <small>不限定业务单元，项目内所有版本都可引用</small>
-                  </span>
-                </button>
-                {units.map((unit) => {
-                  const selected = form.unitIds.includes(unit.id)
-                  const existingCount = repositories.filter((repo) => repo.id !== editingId && repo.businessUnitIds.includes(unit.id)).length
+              <div className="code-binding-list">
+                {form.bindings.map((binding, index) => {
+                  const unitsForProject = projectUnits[binding.projectId] || []
                   return (
-                    <button
-                      key={unit.id}
-                      type="button"
-                      className={`code-unit-option ${selected ? 'is-selected' : ''}`}
-                      aria-pressed={selected}
-                      onClick={() => toggleUnit(unit.id)}
-                    >
-                      <span className="code-unit-check">{selected ? <Check size={13} /> : null}</span>
-                      <span className="code-unit-option-copy">
-                        <strong>{unit.name}</strong>
-                        <small>{unit.description || '暂无描述'}{existingCount ? ` · 已关联 ${existingCount} 个代码库` : ''}</small>
-                      </span>
-                    </button>
+                    <div className="code-binding-row" key={index}>
+                      <div className="form-field">
+                        <span>项目</span>
+                        <DropdownSelect
+                          value={binding.projectId}
+                          options={projects.map((item) => ({ value: item.id, label: item.name }))}
+                          onChange={(value) => changeBindingProject(index, value)}
+                          ariaLabel="关联项目"
+                        />
+                      </div>
+                      <div className="form-field">
+                        <span>业务单元</span>
+                        <DropdownSelect
+                          value={binding.businessUnitId}
+                          options={unitsForProject.map((unit) => ({ value: unit.id, label: unit.name }))}
+                          onChange={(value) => updateBinding(index, { businessUnitId: value })}
+                          ariaLabel="关联业务单元"
+                          disabled={!binding.projectId || !unitsForProject.length}
+                        />
+                      </div>
+                      <label className="form-field">
+                        <span>分支 <em>必填</em></span>
+                        <input
+                          value={binding.branch}
+                          onChange={(event) => updateBinding(index, { branch: event.target.value })}
+                          placeholder="读取分支后点选，或手动输入"
+                        />
+                      </label>
+                      <button
+                        className="btn"
+                        type="button"
+                        disabled={loadingBranches || !branches.length}
+                        onClick={() => openBranchPicker(index)}
+                      >
+                        <GitBranch size={14} /> 选择分支
+                      </button>
+                      <button className="icon-btn" type="button" title="移除该关联" onClick={() => removeBinding(index)}>
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
                   )
                 })}
               </div>
+              <div className="code-binding-tools">
+                <button className="btn tiny" type="button" onClick={addBinding}>
+                  <Plus size={12} /> 添加项目 / 业务单元 / 分支
+                </button>
+                <span className="code-form-hint">
+                  {branches.length
+                    ? `已读取 ${branches.length} 个分支，点击各关联行的「选择分支」在弹窗中筛选选择`
+                    : '请先在上方点击「读取分支」；也可以在各关联行直接手动输入分支名'}
+                </span>
+              </div>
               <p className="code-form-hint">
-                {form.unitIds.length
-                  ? `将关联到 ${form.unitIds.length} 个业务单元；同一业务单元可继续添加其他代码库。`
-                  : units.length
-                    ? '当前未选择业务单元，将作为「全项目通用」代码库；点击上方业务单元即可改为关联到指定单元（可多选）。'
-                    : '当前项目还没有业务单元，保存后将作为「全项目通用」代码库。'}
+                已添加 {form.bindings.length} 条关联；每个项目 + 业务单元都必须选择一个分支，同一项目下同一业务单元只保留一条关联。
               </p>
             </div>
 
@@ -752,9 +853,9 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                 <div className="code-detail-meta">
                   <span className={`tag ${selectedRepository.sourceType === 'remote' ? 'navy' : 'green'}`}>{selectedRepository.sourceType === 'remote' ? '在线' : '本地'}</span>
                   {selectedRepository.module ? <span className="tag purple">{selectedRepository.module}</span> : null}
-                  <span className="tag gray">分支 {selectedRepository.branch || '默认分支'}</span>
-                  <span className={`tag ${!selectedRepository.enabled ? 'orange' : selectedRepository.index ? 'green' : 'orange'}`}>
-                    {!selectedRepository.enabled ? '已停用' : selectedRepository.index ? '已解析' : '待加载'}
+                  <span className="tag gray">关联 {selectedRepository.bindings.length} 条</span>
+                  <span className={`tag ${!selectedRepository.enabled ? 'orange' : selectedRepository.bindings.some((binding) => binding.index) ? 'green' : 'orange'}`}>
+                    {!selectedRepository.enabled ? '已停用' : selectedRepository.bindings.some((binding) => binding.index) ? '已解析' : '待加载'}
                   </span>
                 </div>
               </div>
@@ -762,15 +863,17 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                 <div><span>代码库名称</span><strong>{selectedRepository.name}</strong></div>
                 <div><span>模块 / 用途</span><strong>{selectedRepository.module || '未标注'}</strong></div>
                 <div><span>来源地址</span><strong title={sourceAddress(selectedRepository)}>{sourceAddress(selectedRepository)}</strong></div>
-                <div><span>分支</span><strong>{selectedRepository.branch || '默认分支'}</strong></div>
+                <div><span>分支</span><strong>{Array.from(new Set(selectedRepository.bindings.map((binding) => binding.branch).filter(Boolean))).join('、') || '未配置分支'}</strong></div>
                 <div>
-                  <span>关联业务单元</span>
+                  <span>项目 / 业务单元 / 分支</span>
                   <div className="code-unit-tags code-detail-unit-tags">
-                    {selectedRepository.businessUnitIds.length
-                      ? selectedRepository.businessUnitIds.map((unitId) => (
-                        <span className="tag gray" key={unitId}>{units.find((unit) => unit.id === unitId)?.name || '未知业务单元'}</span>
+                    {selectedRepository.bindings.length
+                      ? selectedRepository.bindings.map((binding, index) => (
+                        <span className="tag gray" key={`${binding.projectId}-${binding.businessUnitId}-${index}`}>
+                          {projectNameOf(binding.projectId)} · {unitNameOf(binding.projectId, binding.businessUnitId)} · {binding.branch || '未配置分支'}
+                        </span>
                       ))
-                      : <span className="tag navy">全项目</span>}
+                      : <span className="tag gray">未关联项目与业务单元</span>}
                   </div>
                 </div>
                 <div><span>加载时间</span><strong>{formatLoadedAt(selectedRepository.lastIndexedAt)}</strong></div>
@@ -789,7 +892,7 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
               </div>
             </section>
 
-            {selectedRepository.index ? (
+            {selectedRepositoryIndex ? (
               <>
                 <section className="panel code-detail-panel">
                   <div className="panel-heading compact">
@@ -801,11 +904,11 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                   <div className="code-detail-columns">
                     <div className="code-detail-block">
                       <h4>核心设计</h4>
-                      <ul>{detailList(selectedRepository.index.architecture, '暂无架构信息').map((item, index) => <li key={`design-${index}`}>{item}</li>)}</ul>
+                      <ul>{detailList(selectedRepositoryIndex.architecture, '暂无架构信息').map((item, index) => <li key={`design-${index}`}>{item}</li>)}</ul>
                     </div>
                     <div className="code-detail-block">
                       <h4>前端约束</h4>
-                      <ul>{detailList(selectedRepository.index.frontendConstraints, '暂无前端约束').map((item, index) => <li key={`constraint-${index}`}>{item}</li>)}</ul>
+                      <ul>{detailList(selectedRepositoryIndex.frontendConstraints, '暂无前端约束').map((item, index) => <li key={`constraint-${index}`}>{item}</li>)}</ul>
                     </div>
                   </div>
                 </section>
@@ -821,30 +924,30 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
                   <div className="code-detail-columns">
                     <div className="code-detail-block">
                       <h4>核心流程</h4>
-                      <ul>{detailList(selectedRepository.index.coreFlows, '暂无核心流程信息').map((item, index) => <li key={`flow-${index}`}>{item}</li>)}</ul>
+                      <ul>{detailList(selectedRepositoryIndex.coreFlows, '暂无核心流程信息').map((item, index) => <li key={`flow-${index}`}>{item}</li>)}</ul>
                     </div>
                     <div className="code-detail-block">
                       <h4>页面与组件</h4>
                       <div className="code-detail-tags">
-                        {detailList(selectedRepository.index.components, '暂无组件').slice(0, 60).map((item) => <span className="tag gray" key={`component-${item}`}>{item}</span>)}
+                        {detailList(selectedRepositoryIndex.components, '暂无组件').slice(0, 60).map((item) => <span className="tag gray" key={`component-${item}`}>{item}</span>)}
                       </div>
                     </div>
                     <div className="code-detail-block">
                       <h4>路由</h4>
                       <div className="code-detail-tags">
-                        {detailList(selectedRepository.index.routes, '暂无路由').slice(0, 60).map((item) => <span className="tag gray" key={`route-${item}`}>{item}</span>)}
+                        {detailList(selectedRepositoryIndex.routes, '暂无路由').slice(0, 60).map((item) => <span className="tag gray" key={`route-${item}`}>{item}</span>)}
                       </div>
                     </div>
                     <div className="code-detail-block">
                       <h4>接口</h4>
                       <div className="code-detail-tags">
-                        {detailList(selectedRepository.index.apis, '暂无接口').slice(0, 60).map((item) => <span className="tag gray" key={`api-${item}`}>{item}</span>)}
+                        {detailList(selectedRepositoryIndex.apis, '暂无接口').slice(0, 60).map((item) => <span className="tag gray" key={`api-${item}`}>{item}</span>)}
                       </div>
                     </div>
                     <div className="code-detail-block">
                       <h4>数据模型 / 表</h4>
                       <div className="code-detail-tags">
-                        {detailList(selectedRepository.index.tables, '暂无数据模型').slice(0, 60).map((item) => <span className="tag gray" key={`table-${item}`}>{item}</span>)}
+                        {detailList(selectedRepositoryIndex.tables, '暂无数据模型').slice(0, 60).map((item) => <span className="tag gray" key={`table-${item}`}>{item}</span>)}
                       </div>
                     </div>
                   </div>
@@ -862,6 +965,53 @@ export default function CodePage({ bootstrap, onRefresh }: Props): React.JSX.Ele
           </>
         ) : null}
       </div>
+
+      <Modal
+        open={branchPickerOpen}
+        title="选择分支"
+        eyebrow="SELECT BRANCH"
+        subtitle={branchPickerBinding
+          ? `为「${projectNameOf(branchPickerBinding.projectId)} / ${unitNameOf(branchPickerBinding.projectId, branchPickerBinding.businessUnitId)}」选择分支，共 ${branches.length} 个（含本地与远端跟踪分支）。`
+          : `共 ${branches.length} 个分支（含本地与远端跟踪分支），可输入关键字筛选后点选。`}
+        size="md"
+        onClose={closeBranchPicker}
+      >
+        <div className="code-branch-picker">
+          <div className="code-branch-toolbar">
+            <input
+              className="code-branch-filter"
+              value={branchFilter}
+              onChange={(event) => setBranchFilter(event.target.value)}
+              placeholder={`筛选分支，共 ${branches.length} 个`}
+              autoFocus
+            />
+            {branchFilter.trim() ? (
+              <span className="code-branch-hint">{filteredBranches.length} / {branches.length}</span>
+            ) : null}
+          </div>
+          <div className="code-branch-list" role="listbox" aria-label="分支列表">
+            {filteredBranches.length ? filteredBranches.map((item) => (
+              <button
+                key={item}
+                type="button"
+                role="option"
+                aria-selected={(branchPickerBinding?.branch || '').trim() === item}
+                className={`code-branch-option ${(branchPickerBinding?.branch || '').trim() === item ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (branchPickerTarget !== null) updateBinding(branchPickerTarget, { branch: item })
+                  closeBranchPicker()
+                }}
+              >
+                <GitBranch size={12} />
+                <span>{item}</span>
+                {(branchPickerBinding?.branch || '').trim() === item ? <Check size={12} /> : null}
+              </button>
+            )) : (
+              <div className="code-branch-empty">没有匹配的分支</div>
+            )}
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={Boolean(updatePreview)}

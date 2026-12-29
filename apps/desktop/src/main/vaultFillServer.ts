@@ -45,6 +45,7 @@ export class VaultFillServer {
   private server: http.Server | null = null
   private token = ''
   private port = 0
+  private intents: Array<{ token: string; entryId: string; projectId: string; host: string; expiresAt: number }> = []
 
   constructor(private readonly manager: WorkspaceManager) {}
 
@@ -86,11 +87,40 @@ export class VaultFillServer {
     this.server = null
     this.port = 0
     this.token = ''
+    this.intents = []
     if (server) {
       server.closeAllConnections?.()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
     return this.status()
+  }
+
+  /** Register a short-lived, single-use fill request for one selected entry. */
+  prepareIntent(entryId: string, targetUrl = ''): { token: string; expiresIn: number } {
+    if (!this.server) throw new Error('填充服务未启动')
+    if (!this.manager.getCurrent()) throw new Error('工作空间尚未打开')
+    const db = this.manager.getDb()
+    const project = db.getProject()
+    const entry = db.listVaultEntries(project.id).find((item) => item.id === entryId)
+    if (!entry) throw new Error('密码条目不存在')
+    if (entry.type !== 'website') throw new Error('仅网站类型凭据支持打开网址')
+    if (!entry.allowAutoFill) throw new Error('该条目未开启自动填充权限')
+    let parsed: URL
+    try {
+      parsed = new URL((targetUrl || entry.url || '').trim())
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('仅支持 http/https')
+    } catch {
+      throw new Error('url 参数必须是有效的 http/https 地址')
+    }
+    const host = hostOf(parsed.toString())
+    if (!matchesDomain(host, entry.allowedDomains, entry.url)) {
+      throw new Error('目标网址不在该条目的自动填充域名范围内')
+    }
+    const token = randomBytes(24).toString('hex')
+    const expiresIn = 120
+    this.intents = this.intents.filter((item) => item.expiresAt > Date.now())
+    this.intents.push({ token, entryId, projectId: project.id, host, expiresAt: Date.now() + expiresIn * 1000 })
+    return { token, expiresIn }
   }
 
   private authorized(request: http.IncomingMessage): boolean {
@@ -168,6 +198,7 @@ export class VaultFillServer {
       const environmentNames = new Map(db.listEnvironments(project.id).map((environment) => [environment.id, environment.name]))
       const credentials = []
       for (const entry of db.listVaultEntries(project.id)) {
+        if (entry.type !== 'website') continue
         if (!entry.allowAutoFill) continue
         if (!matchesDomain(host, entry.allowedDomains, entry.url)) continue
         try {
@@ -187,6 +218,48 @@ export class VaultFillServer {
         }
       }
       writeJson(response, 200, { credentials })
+      return
+    }
+    if (request.method === 'GET' && url.pathname === '/v1/fill-intent') {
+      if (!this.manager.getCurrent()) {
+        writeJson(response, 503, { error: '工作空间尚未打开' })
+        return
+      }
+      const target = url.searchParams.get('url') || ''
+      let host = ''
+      try {
+        const parsed = new URL(target)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('仅支持 http/https')
+        host = hostOf(parsed.toString())
+      } catch {
+        writeJson(response, 400, { error: 'url 参数必须是有效的 http/https 地址' })
+        return
+      }
+      const db = this.manager.getDb()
+      const project = db.getProject()
+      this.intents = this.intents.filter((item) => item.expiresAt > Date.now())
+      const index = this.intents.findIndex((item) => item.projectId === project.id && item.host === host)
+      let credential: {
+        id: string; site: string; url: string; username: string; password: string; environment: string; strength: string
+      } | null = null
+      if (index >= 0) {
+        const [intent] = this.intents.splice(index, 1)
+        const entry = db.listVaultEntries(project.id).find((item) => item.id === intent.entryId)
+        if (entry && entry.type === 'website' && entry.allowAutoFill && matchesDomain(host, entry.allowedDomains, entry.url)) {
+          try {
+            const password = decryptLocalSecret(db.getVaultEntryEncrypted(entry.id))
+            const environment = db.listEnvironments(project.id).find((item) => item.id === entry.environmentId)?.name || ''
+            credential = {
+              id: entry.id, site: entry.site, url: entry.url, username: entry.username, password,
+              environment, strength: entry.strength
+            }
+            db.recordVaultAudit(project.id, entry.id, '自动填充请求（打开网址）', `${host} · ${entry.site}`)
+          } catch {
+            // 当前系统用户无法解密时不返回凭据。
+          }
+        }
+      }
+      writeJson(response, 200, { credential })
       return
     }
     writeJson(response, 404, { error: '接口不存在' })

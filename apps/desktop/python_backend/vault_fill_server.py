@@ -25,6 +25,8 @@ _SERVICE_NAME = "ai-workbench-vault-fill"
 _CORS_ALLOW_HEADERS = "Authorization, Content-Type"
 _CORS_ALLOW_METHODS = "GET, OPTIONS"
 _AUDIT_ACTION = "自动填充请求"
+_AUDIT_ACTION_INTENT = "自动填充请求（打开网址）"
+_INTENT_TTL_SECONDS = 120
 
 _ERROR_UNAUTHORIZED = "缺少或无效的填充服务令牌"
 _ERROR_NO_WORKSPACE = "工作空间尚未打开"
@@ -100,6 +102,17 @@ def _parse_allowed_domains(value: Any) -> List[str]:
 def _allow_auto_fill(value: Any) -> bool:
     # The TypeScript row mapper uses ``row.allow_auto_fill !== 0``.
     return value != 0
+
+
+def _vault_entry_type(row: Any) -> str:
+    """Legacy rows without the type column are treated as website entries."""
+    try:
+        keys = row.keys()
+    except AttributeError:
+        return "website"
+    if "type" not in keys:
+        return "website"
+    return str(row["type"] or "website").strip().lower() or "website"
 
 
 def _validated_target_host(target: str) -> Optional[str]:
@@ -193,6 +206,11 @@ class _VaultFillRequestHandler(BaseHTTPRequestHandler):
             self._write_json(status, body)
             return
 
+        if method == "GET" and parts.path == "/v1/fill-intent":
+            status, body = control._fill_intent_for_query(parts.query)
+            self._write_json(status, body)
+            return
+
         self._write_json(404, {"error": _ERROR_NOT_FOUND})
 
     def _write_options(self) -> None:
@@ -255,6 +273,7 @@ class VaultFillServer:
         self._thread: Optional[threading.Thread] = None
         self._port = 0
         self._token = ""
+        self._intents: List[Dict[str, Any]] = []
 
     @property
     def port(self) -> int:
@@ -319,6 +338,7 @@ class VaultFillServer:
             self._thread = None
             self._port = 0
             self._token = ""
+            self._intents = []
             try:
                 if httpd is not None:
                     httpd.shutdown()
@@ -384,9 +404,7 @@ class VaultFillServer:
                 ).fetchall()
             }
             entries = conn.execute(
-                "SELECT id, environment_id, site, url, username, password_encrypted, strength, "
-                "allow_auto_fill, allowed_domains_json FROM vault_entries "
-                "WHERE project_id = ? ORDER BY rowid ASC",
+                "SELECT * FROM vault_entries WHERE project_id = ? ORDER BY rowid ASC",
                 (project_id,),
             ).fetchall()
 
@@ -394,6 +412,8 @@ class VaultFillServer:
             credentials: List[Dict[str, Any]] = []
             audit_rows: List[Tuple[Any, ...]] = []
             for entry in entries:
+                if _vault_entry_type(entry) != "website":
+                    continue
                 if not _allow_auto_fill(entry["allow_auto_fill"]):
                     continue
                 patterns = _parse_allowed_domains(entry["allowed_domains_json"])
@@ -444,6 +464,123 @@ class VaultFillServer:
                     )
 
             return 200, {"credentials": credentials}
+
+    def _prune_intents_locked(self) -> None:
+        now = time.time()
+        self._intents = [item for item in self._intents if item.get("expiresAt", 0) > now]
+
+    def prepare_intent(self, entry_id: str, target_url: str = "") -> Dict[str, Any]:
+        """Register a short-lived, single-use fill request for one selected entry."""
+        entry_id = str(entry_id or "").strip()
+        if not entry_id:
+            raise ValueError("密码条目不存在")
+        if not os.path.isfile(self.db_path):
+            raise ValueError(_ERROR_NO_WORKSPACE)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            project_id = self._current_project_id(conn)
+            if not project_id:
+                raise ValueError(_ERROR_NO_WORKSPACE)
+            entry = conn.execute(
+                "SELECT * FROM vault_entries WHERE id = ? AND project_id = ?",
+                (entry_id, project_id),
+            ).fetchone()
+            if entry is None:
+                raise ValueError("密码条目不存在")
+            if _vault_entry_type(entry) != "website":
+                raise ValueError("仅网站类型凭据支持打开网址")
+            if not _allow_auto_fill(entry["allow_auto_fill"]):
+                raise ValueError("该条目未开启自动填充权限")
+            target = str(target_url or entry["url"] or "").strip()
+            host = _validated_target_host(target)
+            if host is None:
+                raise ValueError(_ERROR_BAD_URL)
+            patterns = _parse_allowed_domains(entry["allowed_domains_json"])
+            if not _matches_domain(host, patterns, entry["url"] or ""):
+                raise ValueError("目标网址不在该条目的自动填充域名范围内")
+            token = secrets.token_urlsafe(24)
+            with self._lock:
+                self._prune_intents_locked()
+                self._intents.append({
+                    "token": token,
+                    "entryId": entry_id,
+                    "projectId": project_id,
+                    "host": host,
+                    "expiresAt": time.time() + _INTENT_TTL_SECONDS,
+                })
+            return {"token": token, "expiresIn": _INTENT_TTL_SECONDS}
+
+    def _fill_intent_for_query(self, query: str) -> Tuple[int, Dict[str, Any]]:
+        """Consume the pending fill request matching the page host and return its credential."""
+        target = ""
+        values = parse_qs(query, keep_blank_values=True).get("url")
+        if values:
+            target = values[0]
+        if not os.path.isfile(self.db_path):
+            return 503, {"error": _ERROR_NO_WORKSPACE}
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            project_id = self._current_project_id(conn)
+            if not project_id:
+                return 503, {"error": _ERROR_NO_WORKSPACE}
+            host = _validated_target_host(target)
+            if host is None:
+                return 400, {"error": _ERROR_BAD_URL}
+            intent = None
+            with self._lock:
+                self._prune_intents_locked()
+                for index, item in enumerate(self._intents):
+                    if item.get("projectId") == project_id and item.get("host") == host:
+                        intent = self._intents.pop(index)
+                        break
+            if intent is None:
+                return 200, {"credential": None}
+            entry = conn.execute(
+                "SELECT * FROM vault_entries WHERE id = ? AND project_id = ?",
+                (intent["entryId"], intent["projectId"]),
+            ).fetchone()
+            if (
+                entry is None
+                or _vault_entry_type(entry) != "website"
+                or not _allow_auto_fill(entry["allow_auto_fill"])
+            ):
+                return 200, {"credential": None}
+            patterns = _parse_allowed_domains(entry["allowed_domains_json"])
+            if not _matches_domain(host, patterns, entry["url"] or ""):
+                return 200, {"credential": None}
+            try:
+                password = self._decrypt_callback(entry["password_encrypted"])
+            except Exception:
+                return 200, {"credential": None}
+            if not isinstance(password, str):
+                return 200, {"credential": None}
+            environment = conn.execute(
+                "SELECT name FROM project_environments WHERE id = ? AND project_id = ?",
+                (entry["environment_id"], project_id),
+            ).fetchone()
+            credential = {
+                "id": entry["id"],
+                "site": entry["site"],
+                "url": entry["url"],
+                "username": entry["username"],
+                "password": password,
+                "environment": (environment["name"] or "") if environment else "",
+                "strength": entry["strength"],
+            }
+            with conn:
+                conn.execute(
+                    "INSERT INTO vault_audit (id, project_id, entry_id, action, detail, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        _new_audit_id(),
+                        project_id,
+                        entry["id"],
+                        _AUDIT_ACTION_INTENT,
+                        f"{host} · {entry['site']}",
+                        _utc_now_iso(),
+                    ),
+                )
+            return 200, {"credential": credential}
 
 
 __all__ = ["VaultFillServer"]

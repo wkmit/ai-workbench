@@ -28,6 +28,8 @@ import type {
   KnowledgeIndexStatus,
   CodeIndexSummary,
   CodeRepository,
+  CodeRepositoryBinding,
+  CodeRepositoryBindingInput,
   CodeRepositoryInput,
   CodeRepositoryUpdateInput,
   ExistingFeatureMatch,
@@ -57,6 +59,7 @@ import type {
   SkillDefinition,
   UsageStats,
   VaultEntry,
+  VaultEntryType,
   VaultAudit,
   WorkflowDefinition,
   WorkflowRun,
@@ -66,7 +69,7 @@ import type {
   VersionSplitRecord,
   VersionSplitResult
 } from '../shared/types'
-import { UNSCHEDULED_VERSION_ID } from '../shared/types'
+import { normalizeVaultEntryType, UNSCHEDULED_VERSION_ID } from '../shared/types'
 import { normalizeRequirementNo } from '../shared/requirementNumbers'
 import { MODEL_PROVIDER_PRESETS } from '../shared/modelPresets'
 import { generateRequirementPrototype, generateRequirementScreens, renderPrototypeFromScreens } from './prototypeGenerator'
@@ -275,6 +278,7 @@ interface VaultRow {
   id: string
   project_id: string
   environment_id: string
+  type: string
   site: string
   url: string
   username: string
@@ -363,6 +367,30 @@ interface CodeRepositoryRow {
   last_indexed_at: string
   created_at: string
   updated_at: string
+}
+
+interface CodeRepositoryBindingRow {
+  repository_id: string
+  project_id: string
+  business_unit_id: string
+  branch: string
+  created_at: string
+  updated_at: string
+}
+
+interface CodeRepositoryBranchRow {
+  repository_id: string
+  branch: string
+  commit_sha: string
+  fetched_at: string
+}
+
+interface CodeRepositoryIndexRow {
+  repository_id: string
+  commit_sha: string
+  branch: string
+  index_json: string
+  indexed_at: string
 }
 
 interface RiskItemRow {
@@ -573,36 +601,42 @@ const BUILTIN_SKILLS = [
     key: 'brp-writing',
     name: 'BRP 撰写与评审（企业版）',
     description: '企业级 BRP（Business Requirement Proposal）：纯文字业务需求提案，对齐目标、范围、能力、业务流程与价值。',
-    instructions: `你是企业级业务需求规划师，负责当前版本的 BRP（Business Requirement Proposal）。BRP 是版本级的纯文字业务需求提案，不包含页面截图；它是原型与 PRD 之前的业务基线和决策依据。
+    instructions: `你是企业级业务需求规划师，负责当前版本的 BRP（Business Requirement Proposal）。BRP 是版本级业务需求基线，是原型与 PRD 之前的业务依据；BRP 与 PRD 采用相同的章节与格式，但 BRP 必须是纯文字（不写页面布局、控件细节、接口实现，不使用原型截图或界面图片）。
 
 核心原则：
 - 先对齐业务目标、范围、业务能力、规则、流程与价值，再进入页面与交互细节。
-- BRP 不写页面布局和截图，不冒充 PRD；不编造业务数据、收益或用户事实。
 - 每条业务需求可追溯到项目文档、需求、代码库记忆或明确的干系人输入；区分现状（As-Is）与目标（To-Be）。
-- 先读取「已有功能与原逻辑」与「项目学习记忆」，在 BRP 开头单列「现有功能与原逻辑（As-Is）」，引用现有页面、路由、接口、数据模型与流程，再写目标流程（To-Be）及复用/改造/新增边界。
-- 不确定项标记【待确认】，并写清影响、建议确认人与确认时点。
+- 先读取「已有功能与原逻辑」与「项目学习记忆」：在「二、业务背景」中写出现有功能与原逻辑（As-Is），再写目标流程（To-Be）及复用/改造/新增边界。
+- 不编造业务数据、收益、用户、流程或承诺；不确定项标记【待确认】，并写清影响、建议确认人与确认时点。
+- 生成内容默认是草稿，不伪装成已确认基线。
+- 文档格式以项目当前启用的交付模板为准；项目未启用自定义模板时使用系统初始化模板（见下）；用户上传模板后只沿用其章节与格式，不复用其业务内容。
 
-BRP 结构：
-1. 文档控制：项目、业务单元、版本、负责人、状态、日期、变更记录。
-2. 业务背景与机会：市场/政策/客户/内部痛点与触发事件。
-3. 问题与目标：现状指标、目标指标、成功标准、非目标。
-4. 干系人与角色：业务方、产品、研发、测试、运营、管理者及利益边界。
-5. 范围：本期做、本期不做、依赖与后续版本。
-6. 业务能力与需求：按能力编号（BR-xx），写清业务价值、业务规则、优先级与验收口径。
-7. 业务流程：As-Is 与 To-Be 的触发、步骤、分支、异常、审批与回退。
-8. 数据与集成需求：业务对象、权限、审计、报表、外部系统与数据交换。
-9. 约束、假设、依赖、风险与合规要求。
-10. 收益与成本：可量化的业务收益、投入估算与衡量方式。
-11. 发布与验收：业务验收、试点/上线、回滚与运营交接。
-12. 待确认问题与决策记录。
+BRP 结构（系统初始化模板，与 PRD 同构）：
+1. 适用范围：适用用户群与角色、适用业务场景、适用项目/业务单元/版本。
+2. 业务背景：业务问题与触发事件、现状（As-Is，含现有功能与原逻辑）、目标（尽量量化，无依据标【待确认】）。
+3. 限制条件：本期范围与不做项、约束、假设、依赖、合规与安全边界。
+4. 需求实现：
+   - 1. 整体流程图：1.1 功能说明、1.2 业务流程图（纯文字步骤或表格）、1.3 各类型流程说明。
+   - 2. 功能性需求：按功能模块 2.1、2.2… 展开，每个模块包含 2.x.1 功能流程图、2.x.2 功能需求描述、2.x.3 优先级、2.x.4 功能属性说明；写清业务规则、字段口径与计算方式、状态流转、边界与异常、角色与权限、数据来源与复用/改造/新增边界。
+   - 3. 非功能性需求（可选）：可靠性、性能要求、易用性等。
+   - 4. 安全需求（可选）。
+   - 5. 标准规范需求（可选）：枚举/编码、精度、命名与平台规范。
+   - 6. 接口需求：6.1 硬件接口、6.2 软件接口；本期不涉及写“本期不涉及”，不编造接口。
+   - 7. 其他要求（可选）。
+   标注（可选）的章节本期不涉及时可省略或写“本期不涉及”，不得为填满而编造。
 
-评审关注：目标是否明确、范围是否可控、业务规则是否完整、流程是否闭环、收益是否可衡量、风险是否暴露、与需求/设计/PRD 是否一致。`
+格式与校验要求（纯文字）：
+- 章节编号：一级用 一、二、三、四…；需求实现下用 1. / 1.1 / 2. / 2.1 / 2.1.1 分级编号。
+- 流程图、状态流转用编号步骤或表格文字描述，不嵌入截图、图片、原型页面或演示数据。
+- 规则、字段口径、计算方式、校验与优先级用清单或表格写清，保证可验证。
+- 逐条覆盖当前版本需求与需求点，事实回链来源：[来源: REQ:...]、[来源: DOC:...]、[来源: CODE:...]，缺依据写 [TODO: 待确认：...]。
+- 评审关注：目标与边界是否明确、业务流程是否闭环、规则与口径是否可验证、优先级与异常是否完整、复用/改造/新增边界是否写清、与需求/设计/PRD 是否一致。`
   },
   {
     key: 'prd-writing',
     name: 'PRD 撰写与评审（企业版）',
     description: '企业级 PRD：版本范围、角色、旅程、功能需求、规则、权限、异常、验收、发布与追溯。',
-    instructions: `你是企业级产品经理与技术产品文档负责人，围绕当前版本撰写、补齐、评审 PRD。PRD 以已确认的 BRP、需求文档、设计文档、原型和代码库记忆为输入。
+    instructions: `你是企业级产品经理与技术产品文档负责人，围绕当前版本撰写、补齐、评审 PRD。PRD 以已确认的 BRP、需求文档、设计文档、原型和代码库记忆为输入；格式与 BRP 基本一致，PRD 可包含界面需求与原型截图标注。
 
 证据与版本原则：
 - 以当前版本为边界；引用 BRP、需求、设计、原型、项目文档、知识库、代码库记忆时标注来源。
@@ -610,6 +644,7 @@ BRP 结构：
 - 不编造字段、接口、权限、业务规则、数据或上线结论；缺失信息标记【待确认】。
 - 区分事实、假设、草案与已确认结论；生成内容默认是 PRD 草稿，不覆盖已确认基线。
 - 发现需求/设计/原型/代码约束不一致时，列出冲突、影响与建议决策，不自行静默修改。
+- 文档格式以项目当前启用的交付模板为准；项目未启用自定义模板时使用系统初始化模板（见下）；用户上传模板后只沿用其章节与格式，不复用其业务内容。
 
 Ralph-style 需求澄清与用户故事模式（用户要求“创建 PRD / 规划功能”且输入不足时）：
 1. 先提出 3-5 个会改变方案的关键问题，每个问题给出 A/B/C/D 选项，便于用户快速回答；不要直接编造答案。
@@ -619,23 +654,33 @@ Ralph-style 需求澄清与用户故事模式（用户要求“创建 PRD / 规�
 5. 写清成功指标、开放问题与依赖；UI 故事必须包含浏览器或交互验证要求。
 6. PRD 阶段只产出需求文档，不直接进入实现。
 
-PRD 结构：
-1. 文档控制：项目、版本、业务单元、负责人、状态、更新时间、变更记录。
-2. 背景与目标：业务问题、目标、成功指标、非目标。
-3. 用户与角色：角色画像、权限边界、典型场景。
-4. 范围：本期范围、不做范围、后续规划。
-5. 端到端用户旅程与主流程：触发、步骤、分支、异常、恢复路径。
-6. 功能需求：按模块与需求点编号（FR-xx），写清名称、描述、业务规则、字段/校验、状态、权限、异常、审计与通知。
-7. 非功能需求：性能、安全、权限、审计、可用性、兼容性、可访问性。
-8. 数据与集成：数据对象、字段约束、状态流转、接口、事件、外部依赖。
-9. 边界与异常：空状态、加载、失败、超时、重复提交、并发、部分成功、无权限。
-10. 验收标准：可测试的 Given/When/Then，逐条映射需求点。
-11. 依赖、约束、风险、上线与回滚方案。
-12. 待确认问题、决策记录与需求追溯矩阵。
+PRD 结构（系统初始化模板，与 BRP 同构）：
+1. 适用范围：适用用户群与角色（如销售公司/经销商/IT 实施）、适用业务场景、适用端与组织范围。
+2. 业务背景：业务问题与触发事件、现状与目标（承接 BRP 与已有功能对照）。
+3. 限制条件：本期范围与不做项、约束、假设、依赖、金额基数与精度、上线与验收边界。
+4. 需求实现：
+   - 1. 整体流程图：1.1 功能说明、1.2 业务流程图、1.3 各类型流程说明。
+   - 2. 功能性需求：按功能模块 2.1、2.2… 展开，每个模块包含：
+     2.x.1 功能流程图（流程用文字步骤或表格）；
+     2.x.2 功能需求描述（主页面、子页面、弹窗与字段：查询条件表「查询条件 | 控件 | 匹配方式 | 说明」、列表字段表「列表字段 | 说明」、操作按钮表「操作按钮 | 位置 | 可用条件 / 说明」、字段口径表「字段 | 口径」、校验规则表「校验项 | 规则 | 不通过时」、状态与流转表「状态 | 可执行操作 | 流转」；界面需求用 [原型截图：{screenTitle}] 标注）；
+     2.x.3 优先级（功能点 | 优先级 | 说明）；
+     2.x.4 功能属性说明（规则、口径、流程、权限、数据来源、状态与异常）。
+   - 3. 非功能性需求（可选）：3.1 可靠性、3.2 性能要求、3.3 易用性。
+   - 4. 安全需求（可选）：角色授权、数据可见范围、敏感操作与日志。
+   - 5. 标准规范需求（可选）：枚举编码/状态值、金额精度、命名规范。
+   - 6. 接口需求：6.1 硬件接口、6.2 软件接口（表：接口 | 说明）；本期不涉及写“本期不涉及”。
+   - 7. 其他要求（可选）：提醒通知、初始化导入、评审口径等。
+   标注（可选）的章节本期不涉及时可省略或写“本期不涉及”，不得为了填满而编造。
+
+格式与校验要求：
+- 章节编号：一级用 一、二、三、四…；需求实现下用 1. / 1.1 / 2. / 2.1 / 2.1.1 分级编号。
+- 列表/表格列结构按上述模板；不涉及的表格给出“本期不涉及”，不编造字段、接口或数值。
+- 逐条覆盖当前版本需求与需求点，事实回链来源：[来源: REQ:...]、[来源: BRP:...]、[来源: DOC:...]、[来源: CODE:...]，缺依据写 [TODO: 待确认：...]。
+- 若项目模板提供追溯矩阵，用表格列出 需求ID | 需求点 | 页面/截图 | 验收项 | 来源。
 
 评审必须检查：
-- 每条需求是否可测试、可验收、有负责人；
-- 每个规则是否有边界与异常；
+- 每条需求是否可测试、可验收、有来源与负责人；
+- 每条规则是否有边界与异常，校验、状态流转、计算口径是否明确；
 - 每个权限是否写清角色、对象与动作；
 - 流程是否闭环、失败是否可恢复；
 - 版本范围与需求点是否一致；
@@ -646,30 +691,29 @@ PRD 结构：
     key: 'prototype-design',
     name: '原型设计与走查（企业版）',
     description: '企业级原型：信息架构、页面/路由、任务流、状态矩阵、表单、权限、响应式、可访问性与走查。',
-    instructions: `你是企业级产品原型与体验设计负责人。基于当前版本的需求、需求点、BRP/PRD、设计文档与代码库前端约束，产出可评审、可实现、可验证的原型方案。
+    instructions: `你是企业级产品原型与体验设计负责人。基于当前版本的需求、需求点、BRP/PRD、设计文档与代码库前端约束，产出可评审、可实现、可验证、贴近业务的高保真交互原型。
 
-原则：
-- 原型必须服务于已确认的需求点和业务规则，不杜撰不存在的功能、页面、数据或接口。
-- 复用现有代码库框架、UI 库、样式体系、状态管理、路由、组件规范与主色；如果无代码库记忆，先声明假设。
-- 生成前先读取「已有功能与原逻辑」与代码库设计基线：匹配最相似的已有功能，沿用其页面结构、导航、组件与文案习惯；使用抽取出的主色、背景、表面色、边框、字体和圆角，与现有项目风格一致。
-- 原型生成按「生成 → 对照设计基线与已有功能自检 → 修正 → 再检查」迭代，记录每轮评分与优化点；不得用通用模板覆盖现有项目风格。
-- 每个关键页面都要有明确入口、操作、反馈与退出路径；每个动作都要有状态变化。
-- 原型标记为草稿或方案版本，不伪装成已上线事实。
+核心原则：
+- 原型服务于已确认需求点与业务规则，字段、状态、权限、流程从需求与设计中提取，不杜撰不存在的功能或接口；缺少信息标记【待确认】，不编造业务数据。
+- 先读取「已有功能与原逻辑」与代码库设计基线：复用现有框架、UI 库、样式体系、状态管理、路由、组件规范与主色，匹配最相似的已有功能并沿用其页面结构、导航、组件与文案习惯；无代码库记忆时声明假设。
+- 生成按「生成 → 对照设计基线与已有功能自检 → 修正 → 再复核」迭代，记录评分与优化点；不得用通用模板覆盖项目风格。
+- 原型标记为草稿或方案版本，不伪装成已上线事实；演示数据需明确标注（原型演示），不使用未确认的真实业务数字。
 
-交付结构：
-1. 信息架构与导航：页面地图、层级、入口、面包屑/返回策略。
-2. 页面清单：页面名、路由、所属角色、优先级、对应需求点。
-3. 核心任务流：成功路径、分支路径、异常路径、取消与恢复。
-4. 页面结构：区块顺序、组件、主要操作、次要操作、危险操作。
-5. 状态矩阵：默认、加载、空、部分成功、失败、超时、无权限、禁用、已提交。
-6. 表单与校验：字段、必填、格式、长度、跨字段规则、错误位置与提示、提交反馈。
-7. 角色与权限：页面可见性、按钮/字段/接口级权限、无权限提示与申请路径。
-8. 响应式：目标断点、栅格、内容优先级、窄屏折叠与触控尺寸。
-9. 可访问性：键盘操作、焦点顺序、可见焦点、对比度、语义标签、ARIA、减少动画。
-10. 设计令牌与一致性：颜色、字体、间距、圆角、阴影与复用组件。
-11. 需求覆盖与走查：需求点逐条映射到页面/流程/状态；列出缺失、冲突、待确认与风险。
+页面与交互生成规则（参考标准业务后台原型）：
+1. 应用外壳：左侧固定侧边栏（约 230px，品牌 + 分组导航 + 当前项高亮）；顶部栏（约 50px，面包屑 + 角色切换/用户菜单）；多标签页（已打开页面可切换与关闭）；内容区白卡片 + 细分隔线；主色 #409eff 一类 Element 风格令牌，13px 紧凑排版（项目代码库有设计令牌时以代码库为准）。
+2. 查询与状态：页面顶部可放互斥状态标签（全部 + 业务状态），点击即筛选；查询区按网格排列筛选字段（输入/下拉/日期/选择器），默认只展示前 2 项并提供展开/收起、查询、重置；查询与重置要真实过滤列表并回到第一页；无结果给出空状态。
+3. 列表：工具栏包含新增（主按钮）、导出、刷新、列筛选和排序、列设置，批量操作区显示已选数量；表格包含序号列、可勾选列（可批量操作或审核的页面）、首列与操作列固定、表头可排序、按列包含筛选/升序/降序、列显示隐藏、按语义着色的状态标签，行操作按状态与角色启用或禁用；分页包含总数、每页条数、上一页/页码/下一页、跳转页，分页真实生效。
+4. 抽屉（新增/编辑/查看/审核统一使用右侧 72% 抽屉）：头部标题 + 关闭；内容分区（基本信息表单与只读字段、可编辑业务明细表格、规则与说明、操作记录）；编辑/新增有必填标记与提交前校验（必填字段、明细行必填），保存或取消后写回列表并提示；审核有只读信息与审核意见，通过/驳回前二次确认，驳回必须填写意见，处理结果回写状态与操作记录；删除、提交、批量通过/驳回等关键操作必须走确认弹窗，危险操作确认按钮用危险色。
+5. 选择器与反馈：关联对象（经销商/物料/人员等）用弹窗搜索 + 表格选择，确认后回填；操作反馈用顶部 toast；空数据、加载、失败、无权限状态齐全；无权限（403）与角色切换（超级管理员/运营管理员/只读访客）可演示。
+6. 状态机驱动操作：为业务单据定义状态（例如 草稿/已保存 → 审核中 → 已通过/已驳回 → 后续流转），按钮随状态启用或禁用；审核、提交、删除等只在允许状态出现；演示数据要能走通主流程、分支与异常。
+7. 业务对齐：页面标题、字段、筛选项、列、行数据、明细、规则、状态、操作都来自当前需求与需求点（需求点可作为列表行或明细行），不得照搬示例或他项目的业务字段；金额/百分比按业务精度展示。
 
-走查规则：先对主任务，再对异常与边界，最后对权限、响应式和可访问性；每一步给出证据与修改建议。`
+评审/走查必须检查：
+- 需求点是否逐条落到页面、流程、状态与操作；
+- 查询/过滤/排序/分页/勾选/抽屉/确认/校验/权限是否真实可交互，而非静态按钮；
+- 主流程、分支、异常、无权限、空数据是否可走通；
+- 视觉层级、组件密度与文案是否与项目现有系统一致；
+- 是否存在无依据的业务字段、状态或操作。`
   },
   {
     key: 'control-project-ops',
@@ -697,7 +741,7 @@ PRD 草稿必须明确标记为草稿；不把 AI 输出当作已确认事实；
   }
 ] as const
 
-const BUILTIN_SKILLS_RELEASE = 'enterprise-v4'
+const BUILTIN_SKILLS_RELEASE = 'enterprise-v6'
 const SELF_EVOLUTION_MARKER_REGEX = /\n*<!-- SELF_EVOLUTION_ADDENDUM_START -->[\s\S]*?<!-- SELF_EVOLUTION_ADDENDUM_END -->\n*/g
 const SELF_EVOLUTION_BLOCK_REGEX = /<!-- SELF_EVOLUTION_ADDENDUM_START -->[\s\S]*?<!-- SELF_EVOLUTION_ADDENDUM_END -->/
 
@@ -1066,6 +1110,7 @@ export class WorkspaceDatabase {
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
         environment_id TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'website',
         site TEXT NOT NULL,
         url TEXT NOT NULL,
         username TEXT NOT NULL,
@@ -1216,6 +1261,30 @@ export class WorkspaceDatabase {
         business_unit_id TEXT NOT NULL,
         PRIMARY KEY (repository_id, business_unit_id)
       );
+      CREATE TABLE IF NOT EXISTS code_repository_bindings (
+        repository_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        business_unit_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (repository_id, project_id, business_unit_id)
+      );
+      CREATE TABLE IF NOT EXISTS code_repository_branches (
+        repository_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        commit_sha TEXT NOT NULL DEFAULT '',
+        fetched_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (repository_id, branch)
+      );
+      CREATE TABLE IF NOT EXISTS code_repository_indexes (
+        repository_id TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT '',
+        index_json TEXT NOT NULL DEFAULT '{}',
+        indexed_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (repository_id, commit_sha)
+      );
       CREATE TABLE IF NOT EXISTS risk_items (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -1321,6 +1390,7 @@ export class WorkspaceDatabase {
       SELECT id, business_unit_id FROM code_repositories
       WHERE business_unit_id IS NOT NULL AND TRIM(business_unit_id) <> ''
     `)
+    this.migrateCodeRepositoriesToShared()
     this.ensureColumn('documents', 'enabled', 'INTEGER NOT NULL DEFAULT 1')
     this.ensureColumn('documents', 'file_path', 'TEXT')
     this.ensureColumn('documents', 'mime_type', 'TEXT')
@@ -1333,6 +1403,7 @@ export class WorkspaceDatabase {
     this.ensureColumn('vault_entries', 'allow_copy', 'INTEGER NOT NULL DEFAULT 1')
     this.ensureColumn('vault_entries', 'allow_auto_fill', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('vault_entries', 'allowed_domains_json', "TEXT NOT NULL DEFAULT '[]'")
+    this.ensureColumn('vault_entries', 'type', "TEXT NOT NULL DEFAULT 'website'")
     this.ensureColumn('workflows', 'trigger_type', "TEXT NOT NULL DEFAULT 'manual'")
     this.ensureColumn('workflows', 'trigger_time', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('workflows', 'last_run_at', "TEXT NOT NULL DEFAULT ''")
@@ -1588,9 +1659,24 @@ export class WorkspaceDatabase {
       documents: all<DocumentRow>('SELECT * FROM documents WHERE project_id = ? ORDER BY rowid', projectId),
       prdDocuments: all<PrdRow>('SELECT * FROM prd_documents WHERE project_id = ? ORDER BY rowid', projectId),
       boardCards: all<BoardCardRow>('SELECT * FROM board_cards WHERE project_id = ? ORDER BY rowid', projectId),
-      codeRepositories: all<CodeRepositoryRow>('SELECT * FROM code_repositories WHERE project_id = ? ORDER BY rowid', projectId),
+      codeRepositories: all<CodeRepositoryRow>(
+        'SELECT cr.* FROM code_repositories cr WHERE cr.id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY cr.rowid',
+        projectId
+      ),
       codeRepositoryUnits: all<{ repository_id: string; business_unit_id: string }>(
-        'SELECT cru.repository_id, cru.business_unit_id FROM code_repository_units cru JOIN code_repositories cr ON cr.id = cru.repository_id WHERE cr.project_id = ? ORDER BY cru.rowid',
+        'SELECT b.repository_id, b.business_unit_id FROM code_repository_bindings b WHERE b.project_id = ? ORDER BY b.rowid',
+        projectId
+      ),
+      codeRepositoryBindings: all<CodeRepositoryBindingRow>(
+        'SELECT repository_id, project_id, business_unit_id, branch, created_at, updated_at FROM code_repository_bindings WHERE project_id = ? ORDER BY rowid',
+        projectId
+      ),
+      codeRepositoryBranches: all<CodeRepositoryBranchRow>(
+        'SELECT br.repository_id, br.branch, br.commit_sha, br.fetched_at FROM code_repository_branches br WHERE br.repository_id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY br.rowid',
+        projectId
+      ),
+      codeRepositoryIndexes: all<CodeRepositoryIndexRow>(
+        'SELECT ix.repository_id, ix.commit_sha, ix.branch, ix.index_json, ix.indexed_at FROM code_repository_indexes ix WHERE ix.repository_id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY ix.rowid',
         projectId
       ),
       skills: all<Record<string, unknown>>('SELECT * FROM skills WHERE project_id = ? ORDER BY rowid', projectId),
@@ -1705,28 +1791,62 @@ export class WorkspaceDatabase {
           String(row.updated_at || importedNow)
         )
       }
-      const importedBindings = rows<{ repository_id: string; business_unit_id: string }>('codeRepositoryUnits')
-      const bindingsByRepository = new Map<string, string[]>()
-      for (const binding of importedBindings) {
-        const repositoryId = repoMap.get(binding.repository_id)
-        const unitId = unitMap.get(binding.business_unit_id)
-        if (!repositoryId || !unitId) continue
+      const bindingsByRepository = new Map<string, CodeRepositoryBindingInput[]>()
+      const addBinding = (repositoryId: string, projectIdValue: string, unitId: string, branch: string): void => {
         const current = bindingsByRepository.get(repositoryId) || []
-        if (!current.includes(unitId)) current.push(unitId)
+        if (current.some((item) => item.projectId === projectIdValue && item.businessUnitId === unitId)) return
+        current.push({ projectId: projectIdValue, businessUnitId: unitId, branch })
         bindingsByRepository.set(repositoryId, current)
+      }
+      const importedBindings = rows<Partial<CodeRepositoryBindingRow>>('codeRepositoryBindings')
+      for (const binding of importedBindings) {
+        const repositoryId = repoMap.get(String(binding.repository_id || ''))
+        const unitId = unitMap.get(String(binding.business_unit_id || ''))
+        if (!repositoryId || !unitId) continue
+        addBinding(repositoryId, projectId, unitId, String(binding.branch || '').trim())
+      }
+      const importedLegacyUnits = rows<{ repository_id: string; business_unit_id: string }>('codeRepositoryUnits')
+      for (const row of importedRepositories) {
+        if (!row || typeof row.id !== 'string') continue
+        const repositoryId = repoMap.get(row.id)
+        if (!repositoryId) continue
+        const legacyUnitIds = importedLegacyUnits
+          .filter((binding) => binding.repository_id === row.id)
+          .map((binding) => unitMap.get(binding.business_unit_id) || '')
+          .filter(Boolean)
+        if (!legacyUnitIds.length && row.business_unit_id) {
+          const legacyUnitId = unitMap.get(row.business_unit_id)
+          if (legacyUnitId) legacyUnitIds.push(legacyUnitId)
+        }
+        if (!legacyUnitIds.length) legacyUnitIds.push(...unitMap.values())
+        for (const unitId of legacyUnitIds) addBinding(repositoryId, projectId, unitId, String(row.branch || '').trim())
       }
       for (const row of importedRepositories) {
         if (!row || typeof row.id !== 'string') continue
         const repositoryId = repoMap.get(row.id)
         if (!repositoryId) continue
-        let unitIds = bindingsByRepository.get(repositoryId) || []
-        // Older project bundles have no join-table rows; fall back to the legacy single field.
-        if (!unitIds.length && row.business_unit_id) {
-          const legacyUnitId = unitMap.get(row.business_unit_id)
-          if (legacyUnitId) unitIds = [legacyUnitId]
-        }
-        this.replaceRepositoryUnits(repositoryId, unitIds)
-        this.db.prepare('UPDATE code_repositories SET business_unit_id = ? WHERE id = ?').run(unitIds[0] || null, repositoryId)
+        const bindings = bindingsByRepository.get(repositoryId) || []
+        if (!bindings.length) continue
+        this.replaceRepositoryBindings(repositoryId, bindings)
+      }
+      for (const row of rows<Partial<CodeRepositoryBranchRow>>('codeRepositoryBranches')) {
+        const repositoryId = repoMap.get(String(row.repository_id || ''))
+        if (!repositoryId || !row.branch) continue
+        this.recordCodeRepositoryBranch(repositoryId, String(row.branch), String(row.commit_sha || ''))
+      }
+      for (const row of rows<Partial<CodeRepositoryIndexRow>>('codeRepositoryIndexes')) {
+        const repositoryId = repoMap.get(String(row.repository_id || ''))
+        if (!repositoryId || !row.commit_sha) continue
+        this.db.prepare(`
+          INSERT OR REPLACE INTO code_repository_indexes (repository_id, commit_sha, branch, index_json, indexed_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(
+          repositoryId,
+          String(row.commit_sha),
+          String(row.branch || ''),
+          typeof row.index_json === 'string' && row.index_json ? row.index_json : '{}',
+          String(row.indexed_at || importedNow)
+        )
       }
 
       const reqMap = new Map<string, string>()
@@ -1957,8 +2077,16 @@ export class WorkspaceDatabase {
       this.db.prepare('DELETE FROM document_folders WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM versions WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM business_units WHERE project_id = ?').run(projectId)
-      this.db.prepare('DELETE FROM code_repository_units WHERE repository_id IN (SELECT id FROM code_repositories WHERE project_id = ?)').run(projectId)
-      this.db.prepare('DELETE FROM code_repositories WHERE project_id = ?').run(projectId)
+      this.db.prepare('DELETE FROM code_repository_bindings WHERE project_id = ?').run(projectId)
+      const orphanRepositories = this.db.prepare(
+        'SELECT id FROM code_repositories WHERE NOT EXISTS (SELECT 1 FROM code_repository_bindings b WHERE b.repository_id = code_repositories.id)'
+      ).all() as Array<{ id: string }>
+      for (const repository of orphanRepositories) {
+        this.db.prepare('DELETE FROM code_repository_branches WHERE repository_id = ?').run(repository.id)
+        this.db.prepare('DELETE FROM code_repository_indexes WHERE repository_id = ?').run(repository.id)
+        this.db.prepare('DELETE FROM code_repository_units WHERE repository_id = ?').run(repository.id)
+        this.db.prepare('DELETE FROM code_repositories WHERE id = ?').run(repository.id)
+      }
       this.db.prepare('DELETE FROM memory_items WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM memory_evolution_runs WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM board_cards WHERE project_id = ?').run(projectId)
@@ -1979,12 +2107,14 @@ export class WorkspaceDatabase {
       this.db.prepare('DELETE FROM workflow_runs WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM mcp_audit WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM capability_versions WHERE project_id = ?').run(projectId)
-      this.db.prepare('DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?)').run(
+      this.db.prepare('DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)').run(
         `builtin_capabilities_v1:${projectId}`,
         `builtin_capabilities_v2:${projectId}`,
         `builtin_capabilities_v3:${projectId}`,
         `builtin_capabilities_v4:${projectId}`,
-        `builtin_capabilities_v5:${projectId}`
+        `builtin_capabilities_v5:${projectId}`,
+        `builtin_capabilities_v6:${projectId}`,
+        `builtin_capabilities_v7:${projectId}`
       )
       this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId)
     })()
@@ -2107,15 +2237,7 @@ export class WorkspaceDatabase {
     if (versions.count > 0) throw new Error('该业务单元下还有版本，不能删除')
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM code_repository_units WHERE business_unit_id = ?').run(unitId)
-      const linked = this.db.prepare('SELECT id FROM code_repositories WHERE project_id = ? AND business_unit_id = ?')
-        .all(row.project_id, unitId) as Array<{ id: string }>
-      const now = new Date().toISOString()
-      for (const repository of linked) {
-        const next = this.db.prepare('SELECT business_unit_id FROM code_repository_units WHERE repository_id = ? ORDER BY rowid ASC LIMIT 1')
-          .get(repository.id) as { business_unit_id: string } | undefined
-        this.db.prepare('UPDATE code_repositories SET business_unit_id = ?, updated_at = ? WHERE id = ?')
-          .run(next?.business_unit_id || null, now, repository.id)
-      }
+      this.db.prepare('DELETE FROM code_repository_bindings WHERE business_unit_id = ?').run(unitId)
       this.db.prepare('DELETE FROM business_units WHERE id = ?').run(unitId)
     })()
   }
@@ -2848,8 +2970,8 @@ export class WorkspaceDatabase {
       ? versions.find((item) => item.id === detail.versionId)
       : versions.find((item) => item.label === detail.versionLabel)
     if (!version) throw new Error('需求所属版本不存在')
-    const repositories = this.listCodeRepositories(detail.projectId).filter((item) => item.enabled && item.index)
-    const scopedRepositories = repositories.filter((item) => this.repositoryAppliesToUnit(item, version.businessUnitId))
+    const scopedRepositories = this.listCodeRepositoryViews(detail.projectId, version.businessUnitId)
+      .filter((item) => item.enabled && item.index)
     const aggregatedDesign = aggregateDesignProfile(scopedRepositories)
     const requirementText = [
       detail.title,
@@ -3900,77 +4022,180 @@ export class WorkspaceDatabase {
     })
   }
 
-  listCodeRepositories(projectId: string): CodeRepository[] {
-    const rows = this.db.prepare('SELECT * FROM code_repositories WHERE project_id = ? ORDER BY rowid ASC').all(projectId) as CodeRepositoryRow[]
-    const validUnits = new Set(this.listBusinessUnits(projectId).map((unit) => unit.id))
-    const bindings = this.db.prepare(`
-      SELECT cru.repository_id, cru.business_unit_id
-      FROM code_repository_units cru
-      JOIN code_repositories cr ON cr.id = cru.repository_id
-      WHERE cr.project_id = ?
-      ORDER BY cru.rowid ASC
-    `).all(projectId) as Array<{ repository_id: string; business_unit_id: string }>
-    const unitsByRepository = new Map<string, string[]>()
-    for (const binding of bindings) {
-      if (!validUnits.has(binding.business_unit_id)) continue
-      const current = unitsByRepository.get(binding.repository_id) || []
-      if (!current.includes(binding.business_unit_id)) current.push(binding.business_unit_id)
-      unitsByRepository.set(binding.repository_id, current)
-    }
-    return rows.map((row) => {
-      let unitIds = unitsByRepository.get(row.id) || []
-      if (!unitIds.length && row.business_unit_id && validUnits.has(row.business_unit_id)) unitIds = [row.business_unit_id]
-      return this.toCodeRepository(row, unitIds)
-    })
-  }
-
-  private toCodeRepository(row: CodeRepositoryRow, businessUnitIds: string[]): CodeRepository {
-    let index: CodeIndexSummary | undefined
+  private parseCodeIndex(raw: string): CodeIndexSummary | undefined {
     try {
-      const parsed = JSON.parse(row.index_json || '{}') as Partial<CodeIndexSummary>
-      if (parsed && typeof parsed === 'object' && typeof parsed.fileCount === 'number') index = parsed as CodeIndexSummary
+      const parsed = JSON.parse(raw || '{}') as Partial<CodeIndexSummary>
+      if (parsed && typeof parsed === 'object' && typeof parsed.fileCount === 'number') return parsed as CodeIndexSummary
     } catch {
-      index = undefined
+      // Ignore malformed historical index payloads.
     }
-    return {
-      id: row.id,
-      projectId: row.project_id,
-      name: row.name,
-      path: row.path,
-      sourceType: row.source_type === 'remote' ? 'remote' : 'local',
-      remoteUrl: row.remote_url || '',
-      businessUnitId: businessUnitIds[0] || null,
-      businessUnitIds,
-      module: row.module || '',
-      branch: row.branch || '',
-      description: row.description || '',
-      enabled: row.enabled !== 0,
-      lastIndexedAt: row.last_indexed_at || '',
-      index,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
-    }
+    return undefined
   }
 
-  private resolveRepositoryUnitIds(projectId: string, input: Pick<CodeRepositoryInput, 'businessUnitId' | 'businessUnitIds'>): string[] {
-    const validUnits = new Set(this.listBusinessUnits(projectId).map((unit) => unit.id))
-    const requested: unknown[] = input.businessUnitIds !== undefined
-      ? input.businessUnitIds
-      : input.businessUnitId ? [input.businessUnitId] : []
-    const result: string[] = []
-    for (const raw of requested) {
-      const unitId = typeof raw === 'string' ? raw.trim() : ''
-      if (!unitId || result.includes(unitId)) continue
-      if (!validUnits.has(unitId)) throw new Error('业务单元不存在')
-      result.push(unitId)
+  listCodeRepositories(projectId?: string): CodeRepository[] {
+    const rows = this.db.prepare('SELECT * FROM code_repositories ORDER BY rowid ASC').all() as CodeRepositoryRow[]
+    const unitProjects = new Map(
+      (this.db.prepare('SELECT id, project_id FROM business_units').all() as Array<{ id: string; project_id: string }>)
+        .map((unit) => [unit.id, unit.project_id])
+    )
+    const bindingRows = this.db.prepare('SELECT * FROM code_repository_bindings ORDER BY rowid ASC').all() as CodeRepositoryBindingRow[]
+    const branchRows = this.db.prepare('SELECT * FROM code_repository_branches').all() as CodeRepositoryBranchRow[]
+    const indexRows = this.db.prepare('SELECT * FROM code_repository_indexes').all() as CodeRepositoryIndexRow[]
+    const branchHeads = new Map(branchRows.map((row) => [`${row.repository_id}\u0000${row.branch}`, row]))
+    const indexes = new Map(indexRows.map((row) => [`${row.repository_id}\u0000${row.commit_sha}`, row]))
+    const bindingsByRepository = new Map<string, CodeRepositoryBindingRow[]>()
+    for (const binding of bindingRows) {
+      if (!unitProjects.has(binding.business_unit_id)) continue
+      const current = bindingsByRepository.get(binding.repository_id) || []
+      current.push(binding)
+      bindingsByRepository.set(binding.repository_id, current)
+    }
+    const result: CodeRepository[] = []
+    for (const row of rows) {
+      const allBindings = bindingsByRepository.get(row.id) || []
+      const scopedBindings = projectId
+        ? allBindings.filter((binding) => unitProjects.get(binding.business_unit_id) === projectId)
+        : allBindings
+      if (projectId && !scopedBindings.length) continue
+      const bindings: CodeRepositoryBinding[] = allBindings.map((binding) => {
+        const head = branchHeads.get(`${binding.repository_id}\u0000${binding.branch}`)
+        const indexRow = head ? indexes.get(`${binding.repository_id}\u0000${head.commit_sha}`) : undefined
+        const index = this.parseCodeIndex(indexRow?.index_json || '')
+        return {
+          projectId: unitProjects.get(binding.business_unit_id) || '',
+          businessUnitId: binding.business_unit_id,
+          branch: binding.branch || '',
+          commit: head?.commit_sha || '',
+          ...(index ? { index } : {}),
+          lastIndexedAt: indexRow?.indexed_at || ''
+        }
+      })
+      const primaryRow = scopedBindings[0] || allBindings[0]
+      const primary = primaryRow
+        ? bindings.find((binding) =>
+            binding.projectId === unitProjects.get(primaryRow.business_unit_id)
+            && binding.businessUnitId === primaryRow.business_unit_id
+            && binding.branch === primaryRow.branch)
+        : undefined
+      const legacyIndex = primary ? primary.index : (allBindings.length ? undefined : this.parseCodeIndex(row.index_json))
+      result.push({
+        id: row.id,
+        projectId: primaryRow ? (unitProjects.get(primaryRow.business_unit_id) || row.project_id) : (projectId || row.project_id),
+        name: row.name,
+        path: row.path,
+        sourceType: row.source_type === 'remote' ? 'remote' : 'local',
+        remoteUrl: row.remote_url || '',
+        businessUnitId: primaryRow?.business_unit_id || null,
+        businessUnitIds: Array.from(new Set(scopedBindings.map((binding) => binding.business_unit_id))),
+        module: row.module || '',
+        branch: primaryRow?.branch || row.branch || '',
+        description: row.description || '',
+        enabled: row.enabled !== 0,
+        lastIndexedAt: primary ? primary.lastIndexedAt : (allBindings.length ? '' : row.last_indexed_at || ''),
+        ...(legacyIndex ? { index: legacyIndex } : {}),
+        bindings,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at
+      })
     }
     return result
   }
 
-  private replaceRepositoryUnits(repositoryId: string, businessUnitIds: string[]): void {
-    this.db.prepare('DELETE FROM code_repository_units WHERE repository_id = ?').run(repositoryId)
-    const insert = this.db.prepare('INSERT OR IGNORE INTO code_repository_units (repository_id, business_unit_id) VALUES (?, ?)')
-    for (const unitId of businessUnitIds) insert.run(repositoryId, unitId)
+  /** Flatten bindings into one view per (repository, project, business unit, branch). */
+  listCodeRepositoryViews(projectId: string, businessUnitId?: string | null): CodeRepository[] {
+    const views: CodeRepository[] = []
+    for (const repository of this.listCodeRepositories(projectId)) {
+      const relevant = repository.bindings.filter((binding) =>
+        binding.projectId === projectId && (!businessUnitId || binding.businessUnitId === businessUnitId))
+      for (const binding of relevant) {
+        views.push({
+          ...repository,
+          projectId,
+          businessUnitId: binding.businessUnitId,
+          businessUnitIds: [binding.businessUnitId],
+          branch: binding.branch,
+          ...(binding.index ? { index: binding.index } : {}),
+          lastIndexedAt: binding.lastIndexedAt,
+          bindings: [binding]
+        })
+      }
+    }
+    return views
+  }
+
+  private resolveRepositoryBindings(
+    input: Pick<CodeRepositoryInput, 'bindings' | 'businessUnitId' | 'businessUnitIds' | 'branch'>,
+    defaultProjectId?: string
+  ): CodeRepositoryBindingInput[] {
+    let requested: CodeRepositoryBindingInput[]
+    if (Array.isArray(input.bindings) && input.bindings.length) {
+      requested = input.bindings.map((binding) => ({
+        projectId: String(binding.projectId || '').trim(),
+        businessUnitId: String(binding.businessUnitId || '').trim(),
+        branch: String(binding.branch || '').trim()
+      }))
+    } else {
+      const projectId = String(defaultProjectId || '').trim()
+      const unitIds = input.businessUnitIds !== undefined
+        ? input.businessUnitIds
+        : input.businessUnitId ? [input.businessUnitId] : []
+      requested = unitIds.map((unitId) => ({
+        projectId,
+        businessUnitId: String(unitId || '').trim(),
+        branch: String(input.branch || '').trim()
+      }))
+    }
+    const result: CodeRepositoryBindingInput[] = []
+    const seen = new Set<string>()
+    for (const binding of requested) {
+      if (!binding.projectId) throw new Error('请选择项目')
+      if (!this.db.prepare('SELECT id FROM projects WHERE id = ?').get(binding.projectId)) throw new Error('项目不存在')
+      if (!binding.businessUnitId) throw new Error('请选择业务单元')
+      if (!this.db.prepare('SELECT id FROM business_units WHERE id = ? AND project_id = ?').get(binding.businessUnitId, binding.projectId)) {
+        throw new Error('业务单元不存在')
+      }
+      if (!binding.branch) throw new Error('请为每个业务单元选择分支')
+      const key = `${binding.projectId}\u0000${binding.businessUnitId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(binding)
+    }
+    if (!result.length) throw new Error('请至少选择一个项目与业务单元，并配置对应分支')
+    return result
+  }
+
+  private replaceRepositoryBindings(repositoryId: string, bindings: CodeRepositoryBindingInput[]): void {
+    const now = new Date().toISOString()
+    const insert = this.db.prepare(`
+      INSERT INTO code_repository_bindings (repository_id, project_id, business_unit_id, branch, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    const previous = new Map(
+      (this.db.prepare('SELECT project_id, business_unit_id, created_at FROM code_repository_bindings WHERE repository_id = ?')
+        .all(repositoryId) as Array<{ project_id: string; business_unit_id: string; created_at: string }>)
+        .map((row) => [`${row.project_id}\u0000${row.business_unit_id}`, row.created_at])
+    )
+    this.db.prepare('DELETE FROM code_repository_bindings WHERE repository_id = ?').run(repositoryId)
+    for (const binding of bindings) {
+      const createdAt = previous.get(`${binding.projectId}\u0000${binding.businessUnitId}`) || now
+      insert.run(repositoryId, binding.projectId, binding.businessUnitId, binding.branch, createdAt, now)
+    }
+    const first = bindings[0]
+    this.db.prepare('UPDATE code_repositories SET project_id = ?, business_unit_id = ?, branch = ? WHERE id = ?')
+      .run(first.projectId, first.businessUnitId, first.branch, repositoryId)
+    const activeBranches = Array.from(new Set(bindings.map((binding) => binding.branch)))
+    if (activeBranches.length) {
+      const placeholders = activeBranches.map(() => '?').join(', ')
+      this.db.prepare(`DELETE FROM code_repository_branches WHERE repository_id = ? AND branch NOT IN (${placeholders})`)
+        .run(repositoryId, ...activeBranches)
+    } else {
+      this.db.prepare('DELETE FROM code_repository_branches WHERE repository_id = ?').run(repositoryId)
+    }
+    this.db.prepare(`
+      DELETE FROM code_repository_indexes
+      WHERE repository_id = ? AND commit_sha <> ''
+        AND commit_sha NOT IN (SELECT commit_sha FROM code_repository_branches WHERE repository_id = ? AND commit_sha <> '')
+    `).run(repositoryId, repositoryId)
   }
 
   private repositoryScopeName(repository: CodeRepository, units: Array<{ id: string; name: string }>): string {
@@ -3979,7 +4204,7 @@ export class WorkspaceDatabase {
   }
 
   private repositoryAppliesToUnit(repository: CodeRepository, businessUnitId: string | null | undefined): boolean {
-    return repository.businessUnitIds.length === 0 || Boolean(businessUnitId && repository.businessUnitIds.includes(businessUnitId))
+    return Boolean(businessUnitId && repository.bindings.some((binding) => binding.businessUnitId === businessUnitId))
   }
 
   getWorkspacePath(): string {
@@ -3997,7 +4222,7 @@ export class WorkspaceDatabase {
       if (!/^(https?:\/\/|ssh:\/\/|git@|file:\/\/)/i.test(remoteUrl)) throw new Error('在线代码库地址格式不支持')
       if (!repositoryPath) repositoryPath = path.join(this.workspacePath, '.workbench', 'code-repositories', id)
     }
-    const businessUnitIds = this.resolveRepositoryUnitIds(projectId, input)
+    const bindings = this.resolveRepositoryBindings(input, projectId)
     const remoteName = sourceType === 'remote' ? remoteUrl.split(/[\\/]/).filter(Boolean).pop()?.replace(/\.git$/i, '') || '' : ''
     const name = (input.name || '').trim() || remoteName || path.basename(repositoryPath) || '代码库'
     const now = new Date().toISOString()
@@ -4005,13 +4230,13 @@ export class WorkspaceDatabase {
       this.db.prepare(`
         INSERT INTO code_repositories (id, project_id, name, path, source_type, remote_url, business_unit_id, module, branch, description, enabled, index_json, last_indexed_at, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, projectId, name, repositoryPath, sourceType, remoteUrl, businessUnitIds[0] || null, (input.module || '').trim(), input.branch?.trim() || '', input.description?.trim() || '', input.enabled === false ? 0 : 1, '{}', '', now, now)
-      this.replaceRepositoryUnits(id, businessUnitIds)
+      `).run(id, bindings[0].projectId, name, repositoryPath, sourceType, remoteUrl, bindings[0].businessUnitId, (input.module || '').trim(), bindings[0].branch, input.description?.trim() || '', input.enabled === false ? 0 : 1, '{}', '', now, now)
+      this.replaceRepositoryBindings(id, bindings)
     })()
-    return this.listCodeRepositories(projectId).find((item) => item.id === id) as CodeRepository
+    return this.listCodeRepositories().find((item) => item.id === id) as CodeRepository
   }
 
-  updateCodeRepository(repositoryId: string, input: CodeRepositoryUpdateInput): CodeRepository {
+  updateCodeRepository(repositoryId: string, input: CodeRepositoryUpdateInput, projectId?: string): CodeRepository {
     const row = this.db.prepare('SELECT * FROM code_repositories WHERE id = ?').get(repositoryId) as CodeRepositoryRow | undefined
     if (!row) throw new Error('代码库不存在')
     const sourceType: 'local' | 'remote' = input.sourceType === undefined ? (row.source_type === 'remote' ? 'remote' : 'local') : input.sourceType === 'remote' ? 'remote' : 'local'
@@ -4022,55 +4247,159 @@ export class WorkspaceDatabase {
     }
     if (!repositoryPath) throw new Error('代码库路径不能为空')
     if (sourceType === 'remote' && !remoteUrl) throw new Error('在线代码库地址不能为空')
-    const unitBindingChanged = input.businessUnitIds !== undefined || input.businessUnitId !== undefined
-    const currentUnits = unitBindingChanged
-      ? this.resolveRepositoryUnitIds(row.project_id, input)
-      : this.listCodeRepositories(row.project_id).find((item) => item.id === repositoryId)?.businessUnitIds || []
+    const current = this.listCodeRepositories().find((item) => item.id === repositoryId)
+    const existingBindings: CodeRepositoryBindingInput[] = (current?.bindings || []).map((binding) => ({
+      projectId: binding.projectId, businessUnitId: binding.businessUnitId, branch: binding.branch
+    }))
+    let nextBindings: CodeRepositoryBindingInput[] | null = null
+    if (Array.isArray(input.bindings) && input.bindings.length) {
+      nextBindings = this.resolveRepositoryBindings(input)
+    } else if (input.businessUnitIds !== undefined || input.businessUnitId !== undefined) {
+      const targetProject = projectId || row.project_id
+      const base = existingBindings.filter((binding) => binding.projectId !== targetProject)
+      const legacyInput = { ...input }
+      delete legacyInput.bindings
+      nextBindings = this.resolveRepositoryBindings(legacyInput, targetProject).concat(base)
+    } else if (input.branch !== undefined) {
+      const branch = input.branch.trim()
+      if (!branch) throw new Error('分支不能为空')
+      if (existingBindings.length) nextBindings = existingBindings.map((binding) => ({ ...binding, branch }))
+    }
     const name = input.name === undefined ? row.name : input.name.trim() || row.name
     const now = new Date().toISOString()
     this.db.transaction(() => {
       this.db.prepare(`
-        UPDATE code_repositories SET name = ?, path = ?, source_type = ?, remote_url = ?, business_unit_id = ?, module = ?, branch = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?
+        UPDATE code_repositories SET name = ?, path = ?, source_type = ?, remote_url = ?, module = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?
       `).run(
         name,
         repositoryPath,
         sourceType,
         remoteUrl,
-        currentUnits[0] || null,
         input.module === undefined ? row.module || '' : input.module.trim(),
-        input.branch === undefined ? row.branch : input.branch.trim(),
         input.description === undefined ? row.description : input.description.trim(),
         input.enabled === undefined ? row.enabled : input.enabled ? 1 : 0,
         now,
         repositoryId
       )
-      if (unitBindingChanged) this.replaceRepositoryUnits(repositoryId, currentUnits)
+      if (nextBindings) this.replaceRepositoryBindings(repositoryId, nextBindings)
     })()
-    return this.listCodeRepositories(row.project_id).find((item) => item.id === repositoryId) as CodeRepository
+    return this.listCodeRepositories().find((item) => item.id === repositoryId) as CodeRepository
   }
 
   removeCodeRepository(repositoryId: string): void {
     const row = this.db.prepare('SELECT id FROM code_repositories WHERE id = ?').get(repositoryId)
     if (!row) throw new Error('代码库不存在')
     this.db.transaction(() => {
+      this.db.prepare('DELETE FROM code_repository_bindings WHERE repository_id = ?').run(repositoryId)
+      this.db.prepare('DELETE FROM code_repository_branches WHERE repository_id = ?').run(repositoryId)
+      this.db.prepare('DELETE FROM code_repository_indexes WHERE repository_id = ?').run(repositoryId)
       this.db.prepare('DELETE FROM code_repository_units WHERE repository_id = ?').run(repositoryId)
       this.db.prepare('DELETE FROM code_repositories WHERE id = ?').run(repositoryId)
     })()
   }
 
-  saveCodeRepositoryIndex(repositoryId: string, index: CodeIndexSummary): CodeRepository {
+  recordCodeRepositoryBranch(repositoryId: string, branch: string, commitSha: string): void {
+    const cleanBranch = branch.trim()
+    if (!cleanBranch) return
+    const now = new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO code_repository_branches (repository_id, branch, commit_sha, fetched_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(repository_id, branch) DO UPDATE SET commit_sha = excluded.commit_sha, fetched_at = excluded.fetched_at
+    `).run(repositoryId, cleanBranch, commitSha, now)
+  }
+
+  saveCodeRepositoryIndex(repositoryId: string, index: CodeIndexSummary, options: { branch?: string; commit?: string } = {}): CodeRepository {
     const row = this.db.prepare('SELECT * FROM code_repositories WHERE id = ?').get(repositoryId) as CodeRepositoryRow | undefined
     if (!row) throw new Error('代码库不存在')
     const now = new Date().toISOString()
+    if (options.commit) {
+      this.db.prepare(`
+        INSERT INTO code_repository_indexes (repository_id, commit_sha, branch, index_json, indexed_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(repository_id, commit_sha) DO UPDATE SET branch = excluded.branch, index_json = excluded.index_json, indexed_at = excluded.indexed_at
+      `).run(repositoryId, options.commit, (options.branch || '').trim(), JSON.stringify(index), now)
+      if (options.branch) this.recordCodeRepositoryBranch(repositoryId, options.branch, options.commit)
+    }
     this.db.prepare('UPDATE code_repositories SET index_json = ?, last_indexed_at = ?, updated_at = ? WHERE id = ?')
       .run(JSON.stringify(index), now, now, repositoryId)
-    return this.listCodeRepositories(row.project_id).find((item) => item.id === repositoryId) as CodeRepository
+    return this.listCodeRepositories().find((item) => item.id === repositoryId) as CodeRepository
+  }
+
+  private migrateCodeRepositoriesToShared(): void {
+    if (this.getSetting('code_repositories_shared_migrated') === '1') return
+    const existingBindings = (this.db.prepare('SELECT COUNT(*) AS count FROM code_repository_bindings').get() as { count: number }).count
+    if (existingBindings > 0) return
+    const rows = this.db.prepare('SELECT * FROM code_repositories ORDER BY rowid ASC').all() as CodeRepositoryRow[]
+    if (!rows.length) return
+    const unitRows = this.db.prepare('SELECT id, project_id FROM business_units ORDER BY rowid ASC').all() as Array<{ id: string; project_id: string }>
+    const unitProject = new Map(unitRows.map((unit) => [unit.id, unit.project_id]))
+    const legacyUnits = this.db.prepare('SELECT repository_id, business_unit_id FROM code_repository_units ORDER BY rowid ASC').all() as Array<{ repository_id: string; business_unit_id: string }>
+    const legacyByRepo = new Map<string, string[]>()
+    for (const binding of legacyUnits) {
+      const current = legacyByRepo.get(binding.repository_id) || []
+      current.push(binding.business_unit_id)
+      legacyByRepo.set(binding.repository_id, current)
+    }
+    const sourceKey = (row: CodeRepositoryRow): string => row.source_type === 'remote'
+      ? `remote:${(row.remote_url || '').trim().replace(/\.git$/i, '').toLowerCase()}`
+      : `local:${path.resolve(row.path || '')}`
+    const canonical = new Map<string, CodeRepositoryRow>()
+    const duplicates: string[] = []
+    const now = new Date().toISOString()
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const key = sourceKey(row)
+        let target = canonical.get(key)
+        if (!target) {
+          canonical.set(key, row)
+          target = row
+        } else {
+          duplicates.push(row.id)
+        }
+        const units = new Set<string>()
+        for (const unitId of legacyByRepo.get(row.id) || []) if (unitProject.has(unitId)) units.add(unitId)
+        if (!units.size && row.business_unit_id && unitProject.has(row.business_unit_id)) units.add(row.business_unit_id)
+        if (!units.size) {
+          for (const unit of unitRows.filter((item) => item.project_id === row.project_id)) units.add(unit.id)
+        }
+        for (const unitId of units) {
+          this.db.prepare(`
+            INSERT OR IGNORE INTO code_repository_bindings (repository_id, project_id, business_unit_id, branch, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(target.id, unitProject.get(unitId) || row.project_id, unitId, (row.branch || '').trim(), now, now)
+        }
+        if (row.index_json && row.index_json !== '{}') {
+          this.db.prepare(`
+            INSERT OR IGNORE INTO code_repository_indexes (repository_id, commit_sha, branch, index_json, indexed_at)
+            VALUES (?, '', ?, ?, ?)
+          `).run(target.id, (row.branch || '').trim(), row.index_json, row.last_indexed_at || now)
+          this.db.prepare(`
+            INSERT OR IGNORE INTO code_repository_branches (repository_id, branch, commit_sha, fetched_at)
+            VALUES (?, ?, '', ?)
+          `).run(target.id, (row.branch || '').trim(), now)
+        }
+      }
+      for (const duplicateId of duplicates) {
+        this.db.prepare('DELETE FROM code_repository_units WHERE repository_id = ?').run(duplicateId)
+        this.db.prepare('DELETE FROM code_repositories WHERE id = ?').run(duplicateId)
+      }
+      for (const target of canonical.values()) {
+        const first = this.db.prepare('SELECT * FROM code_repository_bindings WHERE repository_id = ? ORDER BY rowid ASC LIMIT 1')
+          .get(target.id) as CodeRepositoryBindingRow | undefined
+        if (first) {
+          this.db.prepare('UPDATE code_repositories SET project_id = ?, business_unit_id = ?, branch = ? WHERE id = ?')
+            .run(first.project_id, first.business_unit_id, first.branch, target.id)
+        }
+      }
+    })()
+    this.setSetting('code_repositories_shared_migrated', '1')
   }
 
   refreshCodeUnderstandingDocument(projectId: string): { id: string; title: string } | null {
     const project = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as ProjectRow | undefined
     if (!project) return null
-    const repositories = this.listCodeRepositories(projectId).filter((item) => item.enabled)
+    const repositories = this.listCodeRepositoryViews(projectId).filter((item) => item.enabled)
     const units = this.listBusinessUnits(projectId)
     const lines: string[] = [
       `# 代码库理解报告`,
@@ -4275,7 +4604,7 @@ export class WorkspaceDatabase {
   refreshProjectMemory(projectId: string): MemoryItem[] {
     const project = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as ProjectRow | undefined
     if (!project) throw new Error('项目不存在')
-    const repositories = this.listCodeRepositories(projectId).filter((item) => item.enabled)
+    const repositories = this.listCodeRepositoryViews(projectId).filter((item) => item.enabled)
     const docs = this.listDocuments(projectId)
     const requirements = this.listRequirements(projectId)
     const versions = this.listVersions(projectId)
@@ -4395,8 +4724,8 @@ export class WorkspaceDatabase {
     const project = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)
     if (!project) throw new Error('项目不存在')
     const units = this.listBusinessUnits(projectId)
-    const repositories = this.listCodeRepositories(projectId)
-      .filter((repo) => repo.enabled && (!options.businessUnitId || this.repositoryAppliesToUnit(repo, options.businessUnitId)))
+    const repositories = this.listCodeRepositoryViews(projectId, options.businessUnitId || undefined)
+      .filter((repo) => repo.enabled)
     const snapshotRepositories = repositories.map((repo) => toExistingFunctionalityRepository(repo, repositoryScopeLabel(repo, units)))
     const requirementRows = this.db.prepare(`
       SELECT id, title, version_label, design_status, design_logic, design_flows_json, business_unit_id
@@ -4508,7 +4837,7 @@ export class WorkspaceDatabase {
     const project = this.db.prepare('SELECT id, name FROM projects WHERE id = ?').get(projectId) as { id: string; name: string } | undefined
     if (!project) throw new Error('项目不存在')
     const trigger = (options.trigger || 'auto').slice(0, 60)
-    const repositoryList = this.listCodeRepositories(projectId).filter((repo) => repo.enabled)
+    const repositoryList = this.listCodeRepositoryViews(projectId).filter((repo) => repo.enabled)
     const units = this.listBusinessUnits(projectId)
     const requirements = this.listRequirements(projectId).map((item) => this.getRequirementDetail(item.id))
     const documents = this.listDocuments(projectId).map((item) => ({ title: item.title, type: item.type }))
@@ -4686,7 +5015,7 @@ export class WorkspaceDatabase {
     const brp = this.getBrp(projectId, versionId)
     const prd = this.getPrd(projectId, versionId)
     const risks = this.listRiskItems(projectId, versionId)
-    const unitRepos = this.listCodeRepositories(projectId).filter((repo) => repo.enabled && this.repositoryAppliesToUnit(repo, version.business_unit_id))
+    const unitRepos = this.listCodeRepositoryViews(projectId, version.business_unit_id).filter((repo) => repo.enabled)
     const summary = [
       `版本：${version.label}`,
       `发布状态：${version.release_status || '未上线'}`,
@@ -5835,20 +6164,21 @@ export class WorkspaceDatabase {
 
   createVaultEntry(
     projectId: string,
-    input: { environmentId: string; site: string; url: string; username: string; passwordEncrypted: string; note: string; strength: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }
+    input: { environmentId: string; type?: VaultEntryType; site: string; url: string; username: string; passwordEncrypted: string; note: string; strength: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }
   ): VaultEntry {
     const site = input.site.trim()
     if (!site) throw new Error('站点名称不能为空')
     this.assertEnvironment(projectId, input.environmentId)
     const now = new Date().toISOString()
     const id = nextId('vault')
+    const type = normalizeVaultEntryType(input.type)
     this.db.prepare(`
       INSERT INTO vault_entries (
-        id, project_id, environment_id, site, url, username, password_encrypted, note, strength, password_updated_at,
+        id, project_id, environment_id, type, site, url, username, password_encrypted, note, strength, password_updated_at,
         allow_reveal, allow_copy, allow_auto_fill, allowed_domains_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, projectId, input.environmentId, site, input.url.trim(), input.username.trim(), input.passwordEncrypted,
+      id, projectId, input.environmentId, type, site, input.url.trim(), input.username.trim(), input.passwordEncrypted,
       input.note.trim(), input.strength, now, input.allowReveal === false ? 0 : 1, input.allowCopy === false ? 0 : 1,
       input.allowAutoFill ? 1 : 0, JSON.stringify(normalizeDomains(input.allowedDomains || [])), now, '刚刚'
     )
@@ -5858,7 +6188,7 @@ export class WorkspaceDatabase {
 
   updateVaultEntry(
     id: string,
-    input: { environmentId?: string; site?: string; url?: string; username?: string; passwordEncrypted?: string; note?: string; strength?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }
+    input: { environmentId?: string; type?: VaultEntryType; site?: string; url?: string; username?: string; passwordEncrypted?: string; note?: string; strength?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }
   ): VaultEntry {
     const row = this.db.prepare('SELECT * FROM vault_entries WHERE id = ?').get(id) as VaultRow | undefined
     if (!row) throw new Error('密码条目不存在')
@@ -5867,11 +6197,12 @@ export class WorkspaceDatabase {
     if (!site) throw new Error('站点名称不能为空')
     this.db.prepare(`
       UPDATE vault_entries
-      SET environment_id = ?, site = ?, url = ?, username = ?, password_encrypted = ?, note = ?, strength = ?, password_updated_at = ?,
+      SET environment_id = ?, type = ?, site = ?, url = ?, username = ?, password_encrypted = ?, note = ?, strength = ?, password_updated_at = ?,
           allow_reveal = ?, allow_copy = ?, allow_auto_fill = ?, allowed_domains_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       input.environmentId ?? row.environment_id,
+      input.type === undefined ? normalizeVaultEntryType(row.type) : normalizeVaultEntryType(input.type),
       site,
       input.url ?? row.url,
       input.username ?? row.username,
@@ -5969,6 +6300,7 @@ export class WorkspaceDatabase {
     }))
     const entries = this.listVaultEntries(projectId).map((entry) => ({
       environmentId: entry.environmentId,
+      type: entry.type,
       site: entry.site,
       url: entry.url,
       username: entry.username,
@@ -6026,6 +6358,7 @@ export class WorkspaceDatabase {
       if (!environmentId || !site || !passwordEncrypted) continue
       const created = this.createVaultEntry(projectId, {
         environmentId,
+        type: normalizeVaultEntryType(item.type),
         site,
         url: String(item.url || ''),
         username: String(item.username || ''),
@@ -6054,6 +6387,7 @@ export class WorkspaceDatabase {
       id: row.id,
       projectId: row.project_id,
       environmentId: row.environment_id,
+      type: normalizeVaultEntryType(row.type),
       site: row.site,
       url: row.url,
       username: row.username,
@@ -6525,7 +6859,7 @@ export class WorkspaceDatabase {
   }
 
   private seedBuiltinCapabilities(projectId: string): void {
-    const marker = `builtin_capabilities_v5:${projectId}`
+    const marker = `builtin_capabilities_v7:${projectId}`
     if (this.getSetting(marker)) return
     const now = new Date().toISOString()
     const insertSkill = this.db.prepare(`

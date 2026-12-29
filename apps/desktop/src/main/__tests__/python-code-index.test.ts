@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WorkspaceDatabase } from '../db'
 import { listRepositoryBranches, scanCodeRepository } from '../codeIndex'
@@ -23,6 +24,48 @@ afterEach(async () => {
 })
 
 describe('Python code repository scanner', () => {
+  it('lists local and remote-tracking branches without truncation in TS and Python', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workbench-py-branches-'))
+    tempDirs.push(root)
+    fs.mkdirSync(path.join(root, '.workbench'), { recursive: true })
+    const db = new WorkspaceDatabase(root)
+    try {
+      const repo = path.join(root, 'repo')
+      fs.mkdirSync(repo, { recursive: true })
+      const git = (args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      git(['init'])
+      git(['config', 'user.email', 'test@example.com'])
+      git(['config', 'user.name', 'Workbench Test'])
+      git(['checkout', '-b', 'main'])
+      fs.writeFileSync(path.join(repo, 'README.md'), '# Demo\n')
+      git(['add', '.'])
+      git(['commit', '-m', 'init'])
+      const head = git(['rev-parse', 'HEAD']).trim()
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: repo,
+        encoding: 'utf8',
+        input: [
+          `create refs/remotes/origin/remote-only ${head}`,
+          `create refs/remotes/origin/HEAD ${head}`,
+          ...Array.from({ length: 102 }, (_, index) => `create refs/heads/bulk-${String(index).padStart(3, '0')} ${head}`)
+        ].join('\n') + '\n',
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+      const tsBranches = await listRepositoryBranches('local', repo)
+      const dbFile = path.join(root, '.workbench', 'workbench.db')
+      const pyBranches = await pythonRequest<{ branches?: string[] }>(
+        dbFile, 'list_repository_branches', { sourceType: 'local', source: repo }, 30000
+      )
+      expect(pyBranches?.branches).toEqual(tsBranches)
+      expect(tsBranches).toEqual(expect.arrayContaining(['main', 'remote-only']))
+      expect(tsBranches).not.toContain('HEAD')
+      expect(tsBranches).not.toContain('origin')
+      expect(tsBranches.length).toBeGreaterThanOrEqual(104)
+    } finally {
+      db.close()
+    }
+  }, 30000)
+
   it('creates, updates, indexes and removes repositories through Python RPC with CRUD parity', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workbench-py-repocrud-'))
     tempDirs.push(root)

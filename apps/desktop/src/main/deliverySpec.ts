@@ -55,17 +55,16 @@ export interface DeliveryGenerationContext {
   prototype: { exists: boolean; screens: string[]; generatedAt: string }
 }
 
-const REQUIRED_BRP_SECTIONS: Array<{ key: string; label: string; pattern: RegExp }> = [
-  { key: 'capabilities', label: '业务能力与需求', pattern: /业务能力|业务需求|需求范围|需求清单|变更需求|需求与影响|功能需求|需求说明|本期变更/ },
-  { key: 'rules', label: '业务规则与例外', pattern: /规则/ },
-  { key: 'acceptance', label: '验收口径', pattern: /验收/ }
+const DEFAULT_REQUIRED_SECTIONS: Array<{ key: string; label: string; pattern: RegExp }> = [
+  { key: 'scope', label: '适用范围', pattern: /适用范围/ },
+  { key: 'background', label: '业务背景', pattern: /业务背景|背景/ },
+  { key: 'constraints', label: '限制条件', pattern: /限制条件|约束|边界|不做|限制/ },
+  { key: 'implementation', label: '需求实现', pattern: /需求实现|功能需求|需求说明/ }
 ]
 
-const REQUIRED_PRD_SECTIONS: Array<{ key: string; label: string; pattern: RegExp }> = [
-  { key: 'functions', label: '功能需求', pattern: /功能需求|需求说明|功能详述|功能设计|需求变更|变更内容|本期变更/ },
-  { key: 'rules', label: '业务规则与异常处理', pattern: /规则|异常|边界/ },
-  { key: 'acceptance', label: '验收标准', pattern: /验收/ }
-]
+const REQUIRED_BRP_SECTIONS: Array<{ key: string; label: string; pattern: RegExp }> = DEFAULT_REQUIRED_SECTIONS.map((section) => ({ ...section }))
+
+const REQUIRED_PRD_SECTIONS: Array<{ key: string; label: string; pattern: RegExp }> = DEFAULT_REQUIRED_SECTIONS.map((section) => ({ ...section }))
 
 export function requirementsForVersion(db: WorkspaceDatabase, projectId: string, version: VersionSummary): RequirementSummary[] {
   return db.listRequirements(projectId).filter((requirement) => (
@@ -160,6 +159,20 @@ function templateMissingSections(titles: string[], template: DeliveryTemplate): 
     .map((section) => section.title)
 }
 
+function templateMissingOutline(text: string, template: DeliveryTemplate | null | undefined): string[] {
+  if (!template) return []
+  const plain = (text || '').replace(/^#{1,6}\s*/gm, '')
+  const haystack = normalizeTemplateHeading(plain)
+  const missing: string[] = []
+  for (const item of template.outline || []) {
+    const label = String(item.label || '').trim()
+    if (!label) continue
+    const normalized = normalizeTemplateHeading(label)
+    if (normalized && !haystack.includes(normalized)) missing.push(label)
+  }
+  return missing
+}
+
 /** Verify structured source tokens point at real objects in the current project/version. */
 export function validateSourceReferences(db: WorkspaceDatabase, projectId: string, version: VersionSummary, markdown: string): DeliveryIssue[] {
   const matches = Array.from(markdown.matchAll(/\[来源\s*[:：]\s*([A-Za-z]+)\s*[:：]\s*([^\]]+)\]/g))
@@ -209,6 +222,7 @@ export function validateBrp(db: WorkspaceDatabase, projectId: string, version: V
   if (!headings.length) issues.push(issue('brp-no-headings', 'block', 'BRP 没有可识别的一级 / 二级章节标题。'))
   if (template) {
     for (const [index, title] of templateMissingSections(headings, template).entries()) issues.push(issue(`brp-template-${index}`, 'block', `不符合项目模板「${template.name} v${template.version}」：缺少章节「${title}」`))
+    for (const [index, title] of templateMissingOutline(markdown, template).entries()) issues.push(issue(`brp-template-format-${index}`, 'warn', `模板格式提示：未找到「${title}」相关子结构，建议按启用模板补全。`))
   } else {
     const missing = missingSections(headings, REQUIRED_BRP_SECTIONS)
     for (const section of missing) issues.push(issue(`brp-missing-${section.key}`, 'block', `缺少必需章节：${section.label}`))
@@ -250,6 +264,7 @@ export function validatePrd(db: WorkspaceDatabase, projectId: string, version: V
   const titles = prd.sections.map((section) => section.title)
   if (template) {
     for (const [index, title] of templateMissingSections(titles, template).entries()) issues.push(issue(`prd-template-${index}`, 'block', `不符合项目模板「${template.name} v${template.version}」：缺少章节「${title}」`))
+    for (const [index, title] of templateMissingOutline(fullMarkdown, template).entries()) issues.push(issue(`prd-template-format-${index}`, 'warn', `模板格式提示：未找到「${title}」相关子结构，建议按启用模板补全。`))
   } else {
     const missing = missingSections(titles, REQUIRED_PRD_SECTIONS)
     for (const section of missing) issues.push(issue(`prd-missing-${section.key}`, 'block', `缺少必需章节：${section.label}`))
@@ -451,7 +466,7 @@ export function getDeliveryOverview(db: WorkspaceDatabase, projectId: string, ve
   const pointCount = details.reduce((sum, detail) => sum + detail.points.length, 0)
   const confirmedDesignCount = reqs.filter((requirement) => requirement.designStatus === '已确认').length
   const docs = selectedDocuments(db, projectId, version, details)
-  const repoCount = db.listCodeRepositories(projectId).filter((repository) => repository.enabled && repository.index && (!repository.businessUnitIds.length || repository.businessUnitIds.includes(version.businessUnitId))).length
+  const repoCount = db.listCodeRepositoryViews(projectId, version.businessUnitId).filter((repository) => repository.enabled && repository.index).length
   const brp = db.getBrp(projectId, version.id)
   const prd = db.getPrd(projectId, version.id)
   const prototype = db.getVersionPrototype(version.id)
@@ -557,33 +572,53 @@ export function confirmDeliveryArtifact(
   db.setSetting(confirmationKey(projectId, version.id, kind), JSON.stringify(confirmed))
 }
 
-const BRP_SYSTEM_PROMPT = `你是个人产品工作台的版本变更业务说明负责人。输出的是「当前版本变更的阐述」，不是全产品手册，也不是把所有模板栏目填满的作业。只写本版本新增、修改、移除及直接影响边界，不重复整个产品存量。
+const BRP_SYSTEM_PROMPT = `你是个人产品工作台的版本变更业务说明负责人。输出的是当前版本（以输入版本范围为准）的业务需求基线（BRP），不是全产品手册。
 规则：
 1. 只依据输入中的版本目标、当前版本需求与需求点、关联文档、需求设计、已有功能摘要。事实必须回链：[来源: REQ:需求ID]、[来源: DOC:文档标题]、[来源: CODE:库名或模块名]。缺关键依据写 [TODO: 待确认：缺什么]，禁止编造角色、场景、权限、数字、流程或承诺。
-2. BRP 是版本级纯文字业务说明，不得写页面布局、控件细节、接口实现、市场规模或商业预测。BRP 与 PRD 可共用同一套项目格式；BRP 不包含原型截图或截图附录。
+2. BRP 与 PRD 使用同一套章节与格式，但 BRP 必须是纯文字业务说明：不得写页面布局、控件细节、接口实现、市场规模或商业预测，不得包含原型截图、图片或界面引用。
 3. 必须逐条覆盖当前版本需求和需求点，并说明本版本变更；保留来源之间的约束与冲突，不抹平。
-4. 格式服从项目模板：先上传的 BRP 模板，否则沿用当前项目 PRD 模板（忽略截图相关章节）；无模板时可使用精简默认结构。背景、范围、目标、角色、场景、权限、流程、数据接口、非功能、依赖风险、追溯等是可选章节，可省略、留空或写“本期不涉及”，不得为填满而编造。
-5. 对当前版本变更真正需要说明的部分：变更需求与影响、业务规则与例外、验收口径，必须写清；其余按相关性写。
-6. 只输出 Markdown 文档，不要解释或代码围栏。以 \`# {项目名} · 版本 {版本号} BRP\` 作为一级标题；按模板或默认章节使用二级标题。
-7. 缺依据的仅限与本次变更核心规则直接相关的缺口写 [TODO: 待确认：...]；不相关的可选栏目直接省略，不制造 TODO。`
+4. 格式服从项目模板：项目启用自定义模板时严格按模板的章节标题与顺序输出；未启用自定义模板时使用系统初始化模板（见下）。系统初始化模板：一级章节依次为「一、适用范围」「二、业务背景」「三、限制条件」「四、需求实现」；「四、需求实现」下依次组织「1. 整体流程图」「2. 功能性需求」（按功能模块 2.1、2.2… 展开，每个模块包含 2.x.1 功能流程图、2.x.2 功能需求描述、2.x.3 优先级、2.x.4 功能属性说明）、「3. 非功能性需求」「4. 安全需求」「5. 标准规范需求」「6. 接口需求」「7. 其他要求」；标注可选的章节本期不涉及时可省略或写“本期不涉及”。
+5. 适用范围写适用用户群与业务场景；业务背景写现状（As-Is，含现有功能与原逻辑）、问题与目标；限制条件写本期不做、约束、假设与依赖；需求实现写清业务流程（纯文字步骤或表格）、功能规则、字段口径、状态流转、边界与异常、角色与权限、优先级与接口需求。不要为了填满可选章节而编造。
+6. 流程图、状态流转用编号步骤或表格文字描述；规则、字段口径、计算方式、校验与优先级用清单或表格写清，保证可验证。纯文字不等于可以省略结构化的口径与规则。
+7. 只输出 Markdown 文档，不要解释或代码围栏。以 \`# {项目名} · 版本 {版本号} BRP\` 作为一级标题；按模板或默认章节使用二级标题（如 \`## 一、适用范围\`）。
+8. 缺依据的仅限与本次变更核心规则直接相关的缺口写 [TODO: 待确认：...]；不相关的可选栏目直接省略，不制造 TODO。`
 
-const PRD_SYSTEM_PROMPT = `你是个人产品工作台的版本变更交付规格负责人。输出的是「当前版本变更」的开发讨论规格，不是全量产品说明。只承接与当前版本变化直接相关的业务基线、需求设计、文档与版本原型。
+const PRD_SYSTEM_PROMPT = `你是个人产品工作台的版本变更交付规格负责人。输出的是当前版本（以输入版本范围为准）的 PRD，不是全量产品手册。只承接与当前版本变化直接相关的业务基线、需求设计、文档与版本原型。
 规则：
 1. 只能依据输入中的 BRP、当前版本需求与需求点、需求设计、关联文档、已有功能摘要。事实、规则、数据、权限必须回链：[来源: REQ:需求ID]、[来源: BRP:章节]、[来源: DOC:文档标题]、[来源: CODE:库名]。缺关键资料标 [TODO: 待确认：...]，禁止编造字段、接口、权限、指标、性能阈值或上线结论。
 2. 每条输入需求及其每个需求点必须出现在 PRD 中并可追踪，不得遗漏或合并不见。需求点有版本归属时优先尊重。
-3. 以当前版本变化为中心组织内容。正常、边界、失败与恢复只在适用的流程中说明；角色、场景、权限、数据接口、非功能、依赖风险、追溯矩阵等都是可选章节，本期不涉及即可省略、留空或写“本期不涉及”，不要套话、不要为了填满而编造。
-4. 固定格式的背景、范围、目标章节可以保留标题并留空或省略，不作为强制内容。重点是本次变更的需求、规则、异常和可测试的验收标准。
+3. 以当前版本为边界组织内容，不重写全产品存量。文档按项目模板的章节与顺序组织；未启用自定义模板时使用系统初始化模板：一级章节依次为「一、适用范围」「二、业务背景」「三、限制条件」「四、需求实现」；「四、需求实现」下依次组织「1. 整体流程图」「2. 功能性需求」「3. 非功能性需求（可选）」「4. 安全需求（可选）」「5. 标准规范需求（可选）」「6. 接口需求」「7. 其他要求（可选）」。
+4. 「四、需求实现」的具体格式：
+   - 整体流程图：1.1 功能说明、1.2 业务流程图、1.3 各类型流程说明；流程用编号步骤或表格文字描述。
+   - 功能性需求：按功能模块 2.1、2.2… 展开，每个模块包含 2.x.1 功能流程图、2.x.2 功能需求描述、2.x.3 优先级、2.x.4 功能属性说明。功能需求描述按需覆盖：主页面查询条件（表：查询条件 | 控件 | 匹配方式 | 说明）、列表字段（表：列表字段 | 说明）、操作按钮（表：操作按钮 | 位置 | 可用条件 / 说明）、子页面与字段口径（表：字段 | 口径）、校验规则（表：校验项 | 规则 | 不通过时）、状态与流转（表：状态 | 可执行操作 | 流转）。
+   - 优先级：表（功能点 | 优先级 | 说明）；功能属性说明：写清规则、口径、流程、权限、数据来源与例外。
+   - 非功能性需求（可选）：可靠性、性能要求、易用性等；安全需求（可选）、标准规范需求（可选）、其他要求（可选）本期不涉及时可省略或写“本期不涉及”。
+   - 接口需求：硬件接口、软件接口（表：接口 | 说明）；本期不涉及写“本期不涉及”，不编造接口。
 5. 截图以当前版本原型为准，界面需求在正文用 [原型截图：{screenTitle}] 标注，由工作台后续绑定；无界面或本期不涉及可不用截图，不编造 UI 或后端能力。
 6. 只输出合法 JSON 对象，不要 Markdown 代码围栏或解释：
 {"title":"版本号 + PRD 标题","version":"v1.0","sections":[{"id":"s1","title":"...","body":"Markdown 正文，可为空","sourceRefs":["REQ:需求ID"],"requirementPointIds":["需求点ID"],"openQuestions":["待确认问题"]}]}
-7. 有项目模板时按项目模板的标题与顺序输出；无模板时默认参考：1. 版本目标与范围；2. 业务背景与 BRP 承接；3. 角色与权限；4. 业务流程与用户旅程；5. 功能需求；6. 业务规则与异常处理；7. 数据与接口；8. 非功能需求；9. 验收标准；10. 依赖、风险与发布；11. 追溯矩阵。其中目标 / 范围 / 背景 / 角色 / 权限 / 流程 / 数据接口 / 非功能 / 风险发布 / 追溯均为可选，可以留空或省略；至少要有本次变更需求与验收。
-8. 在适用的功能需求章节按需求逐条写清：需求点、规则、边界与异常、来源；若模板提供追溯矩阵，用表格列出 需求ID | 需求点 | 页面/截图 | 验收项 | 来源；如本期不涉及角色权限等，不强制生成对应表格。`
+7. 有项目模板时按项目模板的标题与顺序输出；无模板时系统初始化模板的 sections 为四个一级章节（适用范围、业务背景、限制条件、需求实现），每个一级章节的正文用 Markdown 子标题与表格承载上述子结构；至少要有需求实现（功能性需求、规则、异常与验收）。
+8. 在适用的功能需求章节按需求逐条写清：需求点、规则、边界与异常、来源；模板涉及的表格按模块给出，不涉及的项写“本期不涉及”，不要编造；若模板提供追溯矩阵，用表格列出 需求ID | 需求点 | 页面/截图 | 验收项 | 来源。`
 
 function templateInstruction(kind: 'BRP' | 'PRD', template: DeliveryTemplate | null | undefined): string {
   if (!template) return ''
   const sections = template.sections.filter((section) => kind !== 'BRP' || !isScreenshotTemplateSection(section.title))
   const titles = sections.map((section, index) => `${kind === 'BRP' ? '##' : `${index + 1}.`} ${section.title}${section.required === false ? '（可选，可留空或省略）' : ''}`).join('\n')
-  return `\n\n【本项目专用格式，优先于上文默认章节建议】项目启用格式「${template.name} v${template.version}」${kind === 'BRP' && template.name.startsWith('沿用 PRD 格式') ? '（BRP 未单独上传模板，沿用 PRD 格式并排除截图章节）' : ''}：\n${titles}\n${kind === 'BRP' ? 'BRP 请按这些二级标题输出（截图相关章节已排除）；标为可选的章节可留空或省略，不要编造。' : 'PRD 的 sections 请按以上标题与顺序输出；标为可选的章节可留空或省略，不要编造。'}只强制覆盖当前版本需求、需求点及核心变更规则 / 验收。${template.terminology.length ? `\n模板术语参考（仅术语，不是事实）：${template.terminology.join('、')}` : ''}`
+  const inherited = kind === 'BRP' && template.name.startsWith('沿用 PRD 格式') ? '（BRP 未单独上传模板，沿用 PRD 格式并排除截图章节）' : ''
+  const directive = kind === 'BRP'
+    ? 'BRP 请按这些章节标题输出（保持纯文字，不包含截图或图片；截图相关章节已排除）；标为可选的章节可留空或省略，不要编造。'
+    : 'PRD 的 sections 请按以上标题与顺序输出，正文按下方模板子结构组织；标为可选的章节可留空或省略，不要编造。'
+  const outlineLines = (template.outline || []).map((item) => {
+    const level = Number(item.level || 2)
+    const indent = '  '.repeat(Math.max(0, Math.min(level - 2, 3)))
+    const suffix = item.required === false ? '（可选，可留空或省略）' : ''
+    return `${indent}- ${item.title}${suffix}`
+  })
+  const outlineBlock = outlineLines.length ? `\n模板正文子结构（按此层级组织；标注可选的子章节可留空或省略，本期不涉及可写“本期不涉及”）：\n${outlineLines.join('\n')}` : ''
+  const tableRows = (template.tableHeaders || []).filter((row) => row.length > 1).slice(0, 12).map((row) => `- ${row.join(' | ')}`)
+  const tableBlock = tableRows.length ? `\n模板表格列参考（仅沿用列结构与格式，不代表业务事实或数据）：\n${tableRows.join('\n')}` : ''
+  const termLine = template.terminology.length ? `\n模板术语参考（仅术语，不是事实）：${template.terminology.join('、')}` : ''
+  return `\n\n【本项目专用格式，优先于上文默认章节建议】项目启用格式「${template.name} v${template.version}」${inherited}：\n${titles}\n${directive}${outlineBlock}${tableBlock}必须逐条覆盖当前版本需求、需求点，写清核心规则、异常与可验证的验收口径。${termLine}`
 }
 
 export function buildBrpMessages(context: DeliveryGenerationContext, template?: DeliveryTemplate | null, modelInput = context): Array<{ role: 'system' | 'user'; content: string }> {
@@ -672,75 +707,194 @@ export function stripModelMarkdownFence(raw: string): string {
 
 /** Offline, deterministic BRP used only when no model is configured; it never pretends to be AI output. */
 export function buildLocalBrpDraft(context: DeliveryGenerationContext, brpExcerpt = context.brpExcerpt): string {
-  const { project, unitName, version, requirements } = context
-  const lines: string[] = [`# ${project.name} · 版本 ${version.label} BRP`, '', `> 版本：${unitName} / ${version.label} · 本地结构化草稿（未调用模型）`, '']
-  lines.push('## 1. 背景与问题', '', project.summary || '（本期未提供背景补充，可留空。背景是可选骨架章节。）', '', version.summary || '（本期未提供版本背景补充，可留空。）', '')
-  lines.push('## 2. 版本目标与收益', '', `- 版本目标：${version.summary || '（本期未提供目标补充，可留空；仅阐述当前版本变更。）'}`, '')
-  lines.push('## 3. 范围与不做项', '', '### 3.1 本期范围', '', ...requirements.map((requirement) => `- ${requirement.title}（${requirement.priority}）`), '', '### 3.2 不在本期范围', '', '- 本期未提供明确不做项，可留空；不把未列入本版本需求清单的内容自动视为承诺。', '')
-  lines.push('## 4. 角色与场景', '', '本期未提供角色、场景补充；本次版本变更如不涉及，可留空，不作为强制项。', '')
-  lines.push('## 5. 业务能力与需求', '')
+  const { project, unitName, version, requirements, existingFunctionality: existing } = context
+  const lines: string[] = [
+    `# ${project.name} · 版本 ${version.label} BRP`, '',
+    `> 版本：${unitName} / ${version.label} · 本地结构化草稿（未调用模型）· 纯文字业务基线`, ''
+  ]
+  lines.push('## 一、适用范围', '')
+  lines.push(`- 适用项目 / 业务单元 / 版本：${project.name} / ${unitName} / ${version.label}`)
+  lines.push('- 适用用户群与角色：[TODO: 待确认：补充本版本涉及的业务角色与权限边界。]')
+  if (requirements.length) {
+    lines.push('- 适用业务场景：')
+    lines.push(...requirements.map((requirement) => `  - ${requirement.title}`))
+  } else {
+    lines.push('- 适用业务场景：当前版本尚未关联需求。')
+  }
+  lines.push('')
+  lines.push('## 二、业务背景', '')
+  lines.push(project.summary || '[TODO: 待确认：项目背景补充。]', '', version.summary || '[TODO: 待确认：版本目标补充。]')
+  if (existing.indexedRepositories || existing.summary) {
+    lines.push('', '### 现有功能与原逻辑（As-Is）', '', existing.summary.slice(0, 3000) || '未提供已有功能与原逻辑补充。')
+    if (existing.matches.length) lines.push(...existing.matches.slice(0, 6).map((match) => `- 已有功能参考：${match}`))
+  }
+  lines.push('')
+  lines.push('## 三、限制条件', '')
+  lines.push('- 本期范围：仅覆盖下列需求与需求点，不自动把未列入本版本的内容视为承诺。')
+  lines.push(...requirements.map((requirement) => `  - ${requirement.title}（${requirement.priority}）`))
+  lines.push('- 不在本期范围 / 约束 / 假设 / 依赖：[TODO: 待确认：补充本期不做项、约束与外部依赖。]')
+  lines.push('- 纯文字 BRP：不包含页面布局、控件细节、接口实现、原型截图或商业化市场分析预测。')
+  lines.push('')
+  lines.push('## 四、需求实现', '', '### 1. 整体流程图', '', '#### 1.1 功能说明', '')
+  lines.push(`本版本按需求范围实现以下业务能力：${requirements.map((requirement) => requirement.title).join('、')}。`)
+  lines.push('', '#### 1.2 业务流程图', '')
+  const stepsOf = (requirement: GenerationRequirement): string[] => requirement.designFlows.length ? requirement.designFlows : (requirement.designFlow ? [requirement.designFlow] : [])
+  const withFlow = requirements.filter((requirement) => stepsOf(requirement).length > 0)
+  if (withFlow.length) {
+    for (const requirement of withFlow) {
+      lines.push(`${requirement.title}：`)
+      lines.push(...stepsOf(requirement).map((step, index) => `${index + 1}. ${step}`))
+      lines.push('')
+    }
+  } else {
+    lines.push('[TODO: 待确认：补充端到端业务流程步骤。]', '')
+  }
+  lines.push('#### 1.3 各类型流程说明', '', '| 业务类型 | 流程说明 | 来源 |', '| --- | --- | --- |')
   for (const requirement of requirements) {
-    lines.push(`### ${requirement.title}`, '', `- 需求编号：${requirement.requirementNo || requirement.id}`, `- 优先级：${requirement.priority}`, `- 需求说明：${requirement.summary || '[TODO: 待确认：需求背景、目标与边界]'}`, `- 来源：[来源: REQ:${requirement.id}]`)
+    lines.push(`| ${requirement.title} | ${stepsOf(requirement).join(' → ') || '[TODO: 待确认]'} | [来源: REQ:${requirement.id}] |`)
+  }
+  lines.push('')
+  lines.push('### 2. 功能性需求', '')
+  requirements.forEach((requirement, index) => {
+    const moduleIndex = index + 1
+    lines.push(`#### 2.${moduleIndex} ${requirement.title}`, '', `##### 2.${moduleIndex}.1 功能流程图`, '')
+    const steps = stepsOf(requirement)
+    if (steps.length) lines.push(...steps.map((step, stepIndex) => `${stepIndex + 1}. ${step}`))
+    else lines.push('[TODO: 待确认：补充本模块业务流程步骤。]')
+    lines.push('', `##### 2.${moduleIndex}.2 功能需求描述`, '')
+    lines.push(`- 需求编号：${requirement.requirementNo || requirement.id}`)
+    lines.push(`- 需求说明：${requirement.summary || '[TODO: 待确认：需求背景、目标与边界]'}`)
     if (requirement.points.length) {
-      lines.push('- 需求点：', ...requirement.points.map((point) => `  - ${point.title}${point.detail ? `：${point.detail}` : ''}`))
+      lines.push('- 需求点：')
+      lines.push(...requirement.points.map((point) => `  - ${point.title}${point.detail ? `：${point.detail}` : ''}`))
     } else {
       lines.push('- 需求点：[TODO: 待确认：该需求尚未拆解为可独立验收的需求点]')
     }
+    const rulesText = requirement.designLogic || requirement.designImpacts.map((impact) => `- ${impact.dimension}：${impact.detail}（${impact.status}）`).join('\n')
+    lines.push(`- 业务规则与口径：${rulesText || '[TODO: 待确认：补充业务规则、字段口径与例外。]'}`)
+    lines.push('', `##### 2.${moduleIndex}.3 优先级`, '', '| 功能点 | 优先级 | 说明 |', '| --- | --- | --- |')
+    lines.push(`| ${requirement.title} | ${requirement.priority} | [来源: REQ:${requirement.id}] |`)
+    lines.push('', `##### 2.${moduleIndex}.4 功能属性说明`, '', '| 属性 | 说明 |', '| --- | --- |')
+    lines.push(`| 业务规则 | ${requirement.designLogic || '[TODO: 待确认]'} |`)
+    for (const impact of requirement.designImpacts) lines.push(`| ${impact.dimension} | ${impact.detail}（${impact.status}） |`)
+    lines.push(`| 来源 | [来源: REQ:${requirement.id}] |`)
     lines.push('')
-  }
-  lines.push('## 6. 业务流程', '')
-  const withFlow = requirements.filter((requirement) => requirement.designFlows.length || requirement.designFlow)
-  if (withFlow.length) {
-    for (const requirement of withFlow) {
-      const steps = requirement.designFlows.length ? requirement.designFlows : [requirement.designFlow]
-      lines.push(`### ${requirement.title}`, '', steps.map((step) => `- ${step}`).join('\n') || '[TODO: 待确认：补充端到端流程]', '', `来源：[来源: REQ:${requirement.id}]`, '')
-    }
-  } else {
-    lines.push('（本期未提供流程设计；流程是可选骨架章节，如不涉及可留空。）', '')
-  }
-  lines.push('## 7. 业务规则与例外', '')
-  const withRule = requirements.filter((requirement) => requirement.designLogic || requirement.designImpacts.length)
-  if (withRule.length) {
-    for (const requirement of withRule) {
-      lines.push(`### ${requirement.title}`, '', requirement.designLogic || requirement.designImpacts.map((impact) => `- ${impact.dimension}：${impact.detail}（${impact.status}）`).join('\n'), '', `来源：[来源: REQ:${requirement.id}]`, '')
-    }
-  } else {
-    lines.push('[TODO: 待确认：请补充业务规则、约束、计算口径、权限边界与例外。]', '')
-  }
-  lines.push('## 8. 现有功能、依赖与风险', '', context.existingFunctionality.indexedRepositories ? context.existingFunctionality.summary || '（未提供已有功能与原逻辑补充。）' : '（当前尚未加载代码库索引；如需对照已有功能可在代码库页加载后重新生成。本节非强制。）', '')
-  if (context.existingFunctionality.matches.length) lines.push(...context.existingFunctionality.matches.slice(0, 6).map((match) => `- 已有功能参考：${match}`), '')
-  lines.push('## 9. 验收口径', '')
-  for (const requirement of requirements) {
-    lines.push(`### ${requirement.title}`, '', requirement.points.length ? requirement.points.map((point) => `- ${point.title}：${point.detail || '[TODO: 待确认：可测试的验收条件]'}`).join('\n') : `- [TODO: 待确认：为「${requirement.title}」补充可验证验收标准]`, '')
-  }
-  lines.push('## 10. 待确认事项', '', '- [TODO: 待确认：角色、场景与不做的范围。]', '- [TODO: 待确认：业务规则例外、依赖与可量化收益。]', '- [TODO: 待确认：未确认需求点与验收口径。]', '')
+  })
+  lines.push('### 3. 非功能性需求（可选）', '', '本期未提供可靠性、性能要求与易用性补充；如不涉及可写“本期不涉及”，不虚构阈值。', '')
+  lines.push('### 4. 安全需求（可选）', '', '本期未提供安全需求补充；如不涉及可写“本期不涉及”。', '')
+  lines.push('### 5. 标准规范需求（可选）', '', '本期未提供标准规范需求补充；如不涉及可写“本期不涉及”。', '')
+  lines.push('### 6. 接口需求', '', '#### 6.1 硬件接口', '', '本期未提供硬件接口需求；如不涉及写“本期不涉及”，不编造接口。', '')
+  lines.push('#### 6.2 软件接口', '', '本期未提供软件接口需求；如不涉及写“本期不涉及”，不编造接口。', '')
+  lines.push('### 7. 其他要求（可选）', '', '本期未提供其他要求补充；如不涉及可写“本期不涉及”。', '')
   return lines.join('\n')
 }
 
-/** Offline, deterministic PRD composed from the same facts; marked explicitly as a local draft. */
 export function buildLocalPrdDraft(db: WorkspaceDatabase, context: DeliveryGenerationContext): { title: string; version: string; sections: PrdSection[] } {
   const { project, unitName, version, requirements } = context
   const existing = db.getPrd(project.id, version.id)
   const brp = context.brpExcerpt.trim()
-  const risks = db.listRiskItems(project.id, version.id).slice(0, 8)
-  const traceRows = requirements.flatMap((requirement) => (requirement.points.length ? requirement.points : [{ id: `${requirement.id}-all`, title: requirement.title, detail: requirement.summary, status: '待确认' }]).map((point) => (
-    `| ${requirement.requirementNo || requirement.id} | ${point.title} | ${context.prototype.screens.slice(0, 2).join('、') || '[待截图]'} | 验收：${point.title}符合预期并通过人工评审 | [来源: REQ:${requirement.id}] |`
-  )))
+  const stepsOf = (requirement: GenerationRequirement): string[] => requirement.designFlows.length ? requirement.designFlows : (requirement.designFlow ? [requirement.designFlow] : [])
+  const scopeLines = [
+    `- 适用项目 / 业务单元 / 版本：${project.name} / ${unitName} / ${version.label}`,
+    '- 适用用户群：[TODO: 待确认：补充本版本涉及的业务角色与权限边界。]',
+    ...(requirements.length ? ['- 适用业务场景：', ...requirements.map((requirement) => `  - ${requirement.title}`)] : ['- 适用业务场景：当前版本尚未关联需求。'])
+  ]
+  const backgroundLines = [
+    project.summary || '[TODO: 待确认：项目背景补充。]', '',
+    version.summary || '[TODO: 待确认：版本目标补充。]',
+    ...(brp ? ['', '### BRP 承接（当前版本业务基线）', '', `> ${brp.replace(/\n+/g, '\n> ')}`, '', `来源：[来源: BRP:版本 ${version.label}]`] : [])
+  ]
+  const constraintLines = [
+    '- 本期范围：仅覆盖下列需求与需求点，不自动把未列入本版本的内容视为承诺。',
+    ...requirements.map((requirement) => `  - ${requirement.title}（${requirement.priority}）`),
+    '- 不在本期范围 / 约束 / 假设 / 依赖：[TODO: 待确认：补充本期不做项、约束与外部依赖。]',
+    '- 金额 / 数值精度与编码规范以项目模板与平台规范为准；未确认时按 [TODO: 待确认] 标注。'
+  ]
+  const implementation: string[] = ['### 1. 整体流程图', '', '#### 1.1 功能说明', '', `本版本按需求范围实现以下业务能力：${requirements.map((requirement) => requirement.title).join('、')}。`, '', '#### 1.2 业务流程图', '']
+  const withFlow = requirements.filter((requirement) => stepsOf(requirement).length > 0)
+  if (withFlow.length) {
+    for (const requirement of withFlow) {
+      implementation.push(`${requirement.title}：`)
+      implementation.push(...stepsOf(requirement).map((step, index) => `${index + 1}. ${step}`))
+      implementation.push('')
+    }
+  } else {
+    implementation.push('[TODO: 待确认：补充端到端业务流程步骤。]', '')
+  }
+  implementation.push('#### 1.3 各类型流程说明', '', '| 业务类型 | 流程说明 | 来源 |', '| --- | --- | --- |')
+  for (const requirement of requirements) {
+    implementation.push(`| ${requirement.title} | ${stepsOf(requirement).join(' → ') || '[TODO: 待确认]'} | [来源: REQ:${requirement.id}] |`)
+  }
+  implementation.push('', '### 2. 功能性需求', '')
+  requirements.forEach((requirement, index) => {
+    const moduleIndex = index + 1
+    implementation.push(`#### 2.${moduleIndex} ${requirement.title}`, '', `##### 2.${moduleIndex}.1 功能流程图`, '')
+    const steps = stepsOf(requirement)
+    if (steps.length) implementation.push(...steps.map((step, stepIndex) => `${stepIndex + 1}. ${step}`))
+    else implementation.push('[TODO: 待确认：补充本模块业务流程步骤。]')
+    implementation.push('', `##### 2.${moduleIndex}.2 功能需求描述`, '')
+    implementation.push(`- 需求编号：${requirement.requirementNo || requirement.id}`)
+    implementation.push(`- 需求说明：${requirement.summary || '[TODO: 待确认：需求说明]'}`)
+    if (requirement.points.length) {
+      implementation.push('- 需求点：')
+      implementation.push(...requirement.points.map((point) => `  - ${point.title}${point.detail ? `：${point.detail}` : ''}`))
+    } else {
+      implementation.push('- 需求点：[TODO: 待确认：尚未拆解需求点，请补全功能规则、字段与验收。]')
+    }
+    implementation.push(
+      '',
+      '| 查询条件 | 控件 | 匹配方式 | 说明 |',
+      '| --- | --- | --- | --- |',
+      '| [TODO: 待确认：查询条件] | [TODO: 待确认：控件] | [TODO: 待确认：匹配方式] | 需求「' + requirement.title + '」 |',
+      '',
+      '| 列表字段 | 说明 |',
+      '| --- | --- |',
+      '| [TODO: 待确认：列表字段] | 需求「' + requirement.title + '」的列表口径 |',
+      '',
+      '| 操作按钮 | 位置 | 可用条件 / 说明 |',
+      '| --- | --- | --- |',
+      '| [TODO: 待确认：操作按钮] | [TODO: 待确认：位置] | 按状态与权限控制 |',
+      '',
+      '| 字段 | 口径 |',
+      '| --- | --- |',
+      `| [TODO: 待确认：关键字段] | ${requirement.designLogic || '[TODO: 待确认：字段口径与计算规则]'} |`,
+      '',
+      '| 校验项 | 规则 | 不通过时 |',
+      '| --- | --- | --- |',
+      '| [TODO: 待确认：校验项] | [TODO: 待确认：校验规则] | [TODO: 待确认：提示与停留位置] |',
+      '',
+      '| 状态 | 可执行操作 | 流转 |',
+      '| --- | --- | --- |',
+      '| [TODO: 待确认：状态] | [TODO: 待确认：操作] | [TODO: 待确认：流转] |',
+      '',
+      `界面截图：[原型截图：${requirement.title}]`,
+      '',
+      `来源：[来源: REQ:${requirement.id}]`,
+      '',
+      `##### 2.${moduleIndex}.3 优先级`, '',
+      '| 功能点 | 优先级 | 说明 |',
+      '| --- | --- | --- |',
+      `| ${requirement.title} | ${requirement.priority} | [来源: REQ:${requirement.id}] |`,
+      '',
+      `##### 2.${moduleIndex}.4 功能属性说明`, '',
+      `- 业务规则：${requirement.designLogic || '[TODO: 待确认：业务规则、状态流转与边界条件。]'}`
+    )
+    for (const impact of requirement.designImpacts) implementation.push(`- ${impact.dimension}：${impact.detail}（${impact.status}）`)
+    implementation.push('- 异常与恢复：[TODO: 待确认：无权限、校验失败、重复提交、结果未知时的恢复与提示。]', `- 来源：[来源: REQ:${requirement.id}]`, '')
+  })
+  implementation.push(
+    '### 3. 非功能性需求（可选）', '', '本期未提供可靠性、性能要求与易用性补充；如不涉及可写“本期不涉及”，不虚构 SLA、QPS 或数据量。', '',
+    '### 4. 安全需求（可选）', '', '本期未提供安全需求补充；如不涉及可写“本期不涉及”。', '',
+    '### 5. 标准规范需求（可选）', '', '本期未提供标准规范需求补充；如不涉及可写“本期不涉及”。', '',
+    '### 6. 接口需求', '', '#### 6.1 硬件接口', '', '本期未提供硬件接口需求；如不涉及写“本期不涉及”，不编造接口。', '',
+    '#### 6.2 软件接口', '', '| 接口 | 说明 |', '| --- | --- |', '| [TODO: 待确认：接口] | [TODO: 待确认：接口说明] |', '',
+    '### 7. 其他要求（可选）', '', '本期未提供其他要求补充；如不涉及可写“本期不涉及”。', ''
+  )
   const sections: PrdSection[] = [
-    { id: 's1', title: '1. 版本目标与范围', body: [`- 版本：${unitName} / ${version.label}`, `- 版本目标：${version.summary || '（本期未提供目标补充，可留空；本文只阐述当前版本变更。）'}`, '', '本期范围：', ...requirements.map((requirement) => `- ${requirement.title}（${requirement.priority}）`), '', '不在本期范围 / 约束：本期未提供明确不做项，可留空（背景、目标、范围为可选骨架章节）。'].join('\n') },
-    { id: 's2', title: '2. 业务背景与 BRP 承接', body: brp ? `以下内容承接当前版本 BRP，只作为规格输入，不替代 BRP：\n\n> ${brp.replace(/\n+/g, '\n> ')}\n\n来源：[来源: BRP:版本 ${version.label}]` : '[TODO: 待确认：当前版本尚无 BRP，请先生成并确认 BRP 业务基线。]' },
-    { id: 's3', title: '3. 角色与权限', body: ['本期未提供完整角色、场景与权限清单。本次版本变更如不涉及这些内容，本节可留空（非强制）；如涉及，才需补充角色、数据范围与可执行操作。', '', ...requirements.filter((requirement) => requirement.designImpacts.some((impact) => /权限|角色/.test(impact.dimension))).flatMap((requirement) => [`- ${requirement.title}：[来源: REQ:${requirement.id}]`, ...requirement.designImpacts.filter((impact) => /权限|角色/.test(impact.dimension)).map((impact) => `  - ${impact.detail}（${impact.status}）`)])].join('\n') },
-    { id: 's4', title: '4. 业务流程与用户旅程', body: context.requirements.some((requirement) => requirement.designFlows.length || requirement.designFlow) ? context.requirements.filter((requirement) => requirement.designFlows.length || requirement.designFlow).map((requirement) => `### ${requirement.title}\n\n${(requirement.designFlows.length ? requirement.designFlows : [requirement.designFlow]).map((step, index) => `${index + 1}. ${step}`).join('\n')}\n\n来源：[来源: REQ:${requirement.id}]`).join('\n\n') : '（本期未提供流程设计；流程是可选骨架章节，如不涉及可留空，不强制补充。）' },
-    { id: 's5', title: '5. 功能需求', body: requirements.map((requirement, index) => {
-      const pointLines = requirement.points.length ? requirement.points.map((point, pointIndex) => `- **${point.title}**：${point.detail || '[TODO: 待确认：规则、字段与异常]'}（来源：[来源: REQ:${requirement.id}]，需求点 ${pointIndex + 1}）`).join('\n') : '- [TODO: 待确认：尚未拆解需求点，请补全功能规则、字段与验收。]'
-      return `### 5.${index + 1} ${requirement.title}\n\n- 需求编号：${requirement.requirementNo || requirement.id}\n- 优先级：${requirement.priority}\n- 需求背景：${requirement.designLogic || requirement.designFlow || '[TODO: 待确认：需求背景与现状]'}\n- 需求说明：${requirement.summary || '[TODO: 待确认：需求说明]'}\n\n**需求点与规则**\n\n${pointLines}\n\n**异常与恢复**\n\n- [TODO: 待确认：针对「${requirement.title}」补充无权限、校验失败、重复提交、结果未知时的恢复与提示。]\n\n**页面截图**\n\n- [原型截图：${requirement.title}]\n\n来源：[来源: REQ:${requirement.id}]`
-    }).join('\n\n') },
-    { id: 's6', title: '6. 业务规则与异常处理', body: [...requirements.flatMap((requirement) => [`### ${requirement.title}`, '', requirement.designLogic ? `- 设计逻辑：${requirement.designLogic}` : '- [TODO: 待确认：补充业务规则、状态流转和边界条件。]', ...requirement.designImpacts.filter((impact) => !/权限|角色/.test(impact.dimension)).map((impact) => `- ${impact.dimension}：${impact.detail}（${impact.status}）`), `- 来源：[来源: REQ:${requirement.id}]`, '']), '统一异常要求：[TODO: 待确认：逐项确认无权限、非法输入、重复提交、网络/依赖失败、并发冲突与数据回滚范围。]'].join('\n') },
-    { id: 's7', title: '7. 数据与接口', body: '（本期未提供数据模型、字段约束或接口补充；数据与接口是可选骨架章节，如本次变更不涉及可留空，不编造接口。）' },
-    { id: 's8', title: '8. 非功能需求', body: '（本期未提供性能、可用性、兼容性等补充；非功能是可选骨架章节，不涉及可留空，不虚构 SLA、QPS 或数据量。）' },
-    { id: 's9', title: '9. 验收标准', body: requirements.flatMap((requirement) => [`### ${requirement.title}`, '', ...(requirement.points.length ? requirement.points.map((point, index) => `- AC-${requirement.title.slice(0, 4)}-${index + 1}（${point.title}）：前置条件满足时，执行对应操作应得到「${point.detail || '符合需求约定'}」的结果，并能从页面或下游读取确认；异常路径提示明确且保留可恢复状态。来源：[来源: REQ:${requirement.id}]`) : [`- [TODO: 待确认：为「${requirement.title}」补充可测试的验收标准。]`])].join('\n')).join('\n\n') },
-    { id: 's10', title: '10. 依赖、风险与发布', body: risks.length ? risks.map((risk) => `- [${risk.severity}] ${risk.title}：${risk.detail}${risk.suggestion ? `；建议：${risk.suggestion}` : ''}`).join('\n') : '（本期未提供依赖、风险与发布补充；该章节可选，可留空。）' },
-    { id: 's11', title: '11. 追溯矩阵', body: ['| 需求 | 需求点 | 原型页面/截图 | 验收项 | 来源 |', '| --- | --- | --- | --- | --- |', ...traceRows].join('\n') }
+    { id: 's1', title: '一、适用范围', body: scopeLines.join('\n') },
+    { id: 's2', title: '二、业务背景', body: backgroundLines.join('\n') },
+    { id: 's3', title: '三、限制条件', body: constraintLines.join('\n') },
+    { id: 's4', title: '四、需求实现', body: implementation.join('\n') }
   ]
   return { title: `版本 ${version.label} PRD`, version: existing?.version || 'v1.0', sections }
 }

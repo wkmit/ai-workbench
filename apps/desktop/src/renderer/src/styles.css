@@ -1408,6 +1408,7 @@ code { font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace; }
 
 /* Vault */
 .vault-form-grid { display: grid; grid-template-columns: 1fr 130px 1.3fr 120px; gap: 10px; align-items: end; }
+.vault-form-grid.is-entry { grid-template-columns: 1fr 120px 110px 1.3fr 120px; }
 .vault-form-wide { grid-column: 1 / -1; }
 .vault-form-grid .vault-form-wide { grid-column: 1 / -1; }
 .vault-check { display: flex; align-items: center; gap: 6px; height: 34px; color: #5f788b; font-size: 12.5px; }
@@ -1468,6 +1469,27 @@ code { font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace; }
 .vault-fill-extension-path { margin-top: 7px; }
 .vault-fill-hint { color: #91a4b3; font-size: 11px; line-height: 1.5; }
 .vault-permission-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; grid-column: 1 / -1; }
+.vault-permission-hint { grid-column: 1 / -1; margin-top: -4px; color: #91a4b3; font-size: 11px; line-height: 1.5; }
+.vault-site-list { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow-y: auto; padding-right: 2px; }
+.vault-site-group { padding: 5px 6px 6px; border: 1px solid var(--line-soft); border-radius: 9px; background: #fbfdff; }
+.vault-site-head { display: flex; align-items: center; gap: 6px; padding: 2px 2px 5px; }
+.vault-site-icon { display: grid; place-items: center; width: 26px; height: 26px; flex: 0 0 26px; border-radius: 7px; background: #eef5fb; color: #3f6c8d; }
+.vault-site-copy { min-width: 0; flex: 1; }
+.vault-site-copy strong { display: block; overflow: hidden; color: #466277; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.vault-site-copy small { display: block; margin-top: 1px; overflow: hidden; color: #94a5b3; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.vault-site-head .icon-btn { width: 23px; height: 23px; }
+.vault-site-users { display: flex; flex-direction: column; gap: 2px; }
+.vault-user-row { display: flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid transparent; border-radius: 7px; }
+.vault-user-row:hover { background: #f6fafc; }
+.vault-user-row.active { border-color: var(--teal-line); background: #edf8f7; }
+.vault-user-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; padding: 4px 6px; border: 0; background: transparent; cursor: pointer; text-align: left; }
+.vault-user-avatar { display: grid; place-items: center; width: 24px; height: 24px; flex: 0 0 24px; border-radius: 50%; background: var(--teal-soft); color: var(--teal); }
+.vault-user-copy { min-width: 0; flex: 1; }
+.vault-user-copy strong { display: block; overflow: hidden; color: #466277; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.vault-user-copy small { display: block; margin-top: 1px; color: #94a5b3; font-size: 10px; }
+.vault-user-row .icon-btn { width: 23px; height: 23px; }
+.vault-open-hint { align-self: center; color: #8ea1b0; font-size: 11px; line-height: 1.5; }
+.vault-detail-actions { flex-wrap: wrap; align-items: center; }
 .reveal-btn:disabled { opacity: .42; cursor: not-allowed; text-decoration: none; }
 
 @media (max-width: 1200px) {
@@ -2547,11 +2569,21 @@ button.project-picker:hover {
 .code-source-grid { grid-template-columns: 190px minmax(0, 1fr) auto; }
 .code-source-grid .ui-select { width: 100%; min-width: 0; }
 .code-source-grid .ui-select-trigger { height: 38px; border-radius: 9px; font-size: 13.5px; }
-.code-branch-grid { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.6fr); gap: 12px; align-items: center; margin-top: 11px; }
-.code-branch-suggestions { display: flex; flex-wrap: wrap; align-content: center; gap: 5px; min-height: 38px; max-height: 88px; overflow-y: auto; padding: 4px 0; }
-.code-branch-chip { display: inline-flex; align-items: center; gap: 3px; height: 25px; padding: 0 8px; border: 1px solid #d8e4ed; border-radius: 999px; background: #fff; color: #5b7488; cursor: pointer; font-size: 11px; }
-.code-branch-chip:hover { border-color: #9fc1d2; background: #f8fbfd; }
-.code-branch-chip.is-active { border-color: var(--teal); background: var(--teal-soft); color: var(--teal); font-weight: 700; }
+.code-branch-grid { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.6fr); gap: 12px; align-items: start; margin-top: 11px; }
+.code-branch-picker-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 38px; padding: 4px 0; }
+.code-branch-toolbar { display: flex; align-items: center; gap: 7px; }
+.code-branch-filter { height: 28px; min-width: 0; flex: 1; padding: 0 8px; border: 1px solid #d8e4ed; border-radius: 7px; background: #fff; color: #36556c; font-size: 11px; outline: none; }
+.code-branch-filter:focus { border-color: var(--teal); }
+.code-branch-picker { display: flex; flex-direction: column; gap: 10px; }
+.code-branch-list { display: flex; flex-direction: column; gap: 4px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+.code-branch-option { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: #fff; color: #466277; cursor: pointer; font-size: 12px; text-align: left; }
+.code-branch-option:hover { border-color: #a9c6d5; background: #f8fbfd; }
+.code-branch-option.is-active { border-color: var(--teal); background: var(--teal-soft); color: var(--teal); font-weight: 700; }
+.code-branch-option > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-branch-empty { padding: 24px 0; color: #8ea1b0; font-size: 12px; text-align: center; }
+.code-binding-list { display: flex; flex-direction: column; gap: 8px; }
+.code-binding-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(160px, 1fr) minmax(200px, 1.2fr) auto auto; gap: 8px; align-items: end; padding: 10px; border: 1px solid var(--line-soft); border-radius: 9px; background: #fbfdff; }
+.code-binding-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 .code-branch-hint { color: #8196a8; font-size: 11.5px; line-height: 1.6; }
 .code-unit-picker { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .code-unit-option { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 10px 11px; border: 1px solid #dbe6ee; border-radius: 9px; background: #fbfdff; color: #466177; text-align: left; cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease; }

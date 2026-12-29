@@ -54,6 +54,11 @@ import sqlite3
 from typing import Any, Iterable, Mapping
 
 try:  # imported as a package module
+    from .delivery_default_template import (
+        DEFAULT_DELIVERY_TEMPLATE_ID,
+        build_default_delivery_template,
+        is_default_delivery_template,
+    )
     from .project_intelligence import (
         describe_existing_feature_match,
         make_existing_functionality_snapshot,
@@ -62,6 +67,11 @@ try:  # imported as a package module
         to_existing_functionality_repository,
     )
 except ImportError:  # imported as a top-level module (sidecar layout)
+    from delivery_default_template import (
+        DEFAULT_DELIVERY_TEMPLATE_ID,
+        build_default_delivery_template,
+        is_default_delivery_template,
+    )
     from project_intelligence import (
         describe_existing_feature_match,
         make_existing_functionality_snapshot,
@@ -78,6 +88,7 @@ __all__ = [
     "normalize_template_heading",
     "is_optional_template_heading",
     "is_screenshot_template_section",
+    "is_default_delivery_template",
     # markdown / structure
     "extract_markdown_headings",
     "strip_markdown_inline",
@@ -345,13 +356,14 @@ def list_delivery_templates(db: sqlite3.Connection, project_id: str) -> list[dic
 
     Mirrors ``listDeliveryTemplates``: malformed storage resolves to ``[]``;
     sections without an explicit ``required`` flag become optional based on
-    their title.
+    their title.  When no stored PRD template is active, the single system
+    initialized template is appended as active.
     """
     try:
         raw = _get_setting(db, _templates_key(project_id))
         parsed = json.loads(raw) if raw else []
         if not isinstance(parsed, list):
-            return []
+            parsed = []
         templates: list[dict[str, Any]] = []
         for template in parsed:
             if not isinstance(template, dict):
@@ -367,9 +379,19 @@ def list_delivery_templates(db: sqlite3.Connection, project_id: str) -> list[dic
                 sections.append(sec)
             mapped["sections"] = sections
             templates.append(mapped)
-        return templates
     except Exception:
-        return []
+        templates = []
+    if not any(
+        isinstance(item, dict) and item.get("id") == DEFAULT_DELIVERY_TEMPLATE_ID
+        for item in templates
+    ) and not any(
+        isinstance(item, dict)
+        and item.get("kind") == "prd"
+        and item.get("status") == "active"
+        for item in templates
+    ):
+        templates.append(build_default_delivery_template())
+    return templates
 
 
 def get_active_delivery_template(db: sqlite3.Connection, project_id: str, kind: str) -> dict[str, Any] | None:
@@ -421,21 +443,42 @@ def _template_missing_sections(titles: Iterable[str], template: Mapping[str, Any
     return missing
 
 
+def _template_missing_outline(text: str, template: Mapping[str, Any] | None) -> list[str]:
+    """Generic sub-sections the draft is nudged (warning only) to cover."""
+    if not template:
+        return []
+    plain = re.sub(r"^#{1,6}\s*", "", str(text or ""), flags=re.MULTILINE)
+    haystack = normalize_template_heading(plain)
+    missing: list[str] = []
+    for item in template.get("outline") or []:
+        if not isinstance(item, Mapping):
+            continue
+        label = str(item.get("label") or "").strip()
+        if not label:
+            continue
+        normalized = normalize_template_heading(label)
+        if normalized and normalized not in haystack:
+            missing.append(label)
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # Rules / issue constructors and required-section groups
 # ---------------------------------------------------------------------------
 
-_REQUIRED_BRP_SECTIONS = [
-    {"key": "capabilities", "label": "业务能力与需求", "pattern": re.compile(r"业务能力|业务需求|需求范围|需求清单|变更需求|需求与影响|功能需求|需求说明|本期变更")},
-    {"key": "rules", "label": "业务规则与例外", "pattern": re.compile(r"规则")},
-    {"key": "acceptance", "label": "验收口径", "pattern": re.compile(r"验收")},
+# Default structure (also used when no template record is available): the
+# initialized template's four top-level chapters.  Sub-sections, table layouts
+# and pure-text rules are enforced through prompts, the skill and warnings.
+_DEFAULT_REQUIRED_SECTIONS = [
+    {"key": "scope", "label": "适用范围", "pattern": re.compile(r"适用范围")},
+    {"key": "background", "label": "业务背景", "pattern": re.compile(r"业务背景|背景")},
+    {"key": "constraints", "label": "限制条件", "pattern": re.compile(r"限制条件|约束|边界|不做|限制")},
+    {"key": "implementation", "label": "需求实现", "pattern": re.compile(r"需求实现|功能需求|需求说明")},
 ]
 
-_REQUIRED_PRD_SECTIONS = [
-    {"key": "functions", "label": "功能需求", "pattern": re.compile(r"功能需求|需求说明|功能详述|功能设计|需求变更|变更内容|本期变更")},
-    {"key": "rules", "label": "业务规则与异常处理", "pattern": re.compile(r"规则|异常|边界")},
-    {"key": "acceptance", "label": "验收标准", "pattern": re.compile(r"验收")},
-]
+_REQUIRED_BRP_SECTIONS = [dict(section) for section in _DEFAULT_REQUIRED_SECTIONS]
+
+_REQUIRED_PRD_SECTIONS = [dict(section) for section in _DEFAULT_REQUIRED_SECTIONS]
 
 
 def _issue(issue_id: str, severity: str, message: str) -> dict[str, str]:
@@ -836,58 +879,71 @@ def _get_version_prototype(db: sqlite3.Connection, version_id: str) -> dict[str,
 
 
 def _list_code_repositories(db: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
-    """Port of ``WorkspaceDatabase.listCodeRepositories`` (only fields used here)."""
+    """Shared workspace repositories scoped through project/unit/branch bindings."""
     try:
-        rows = db.execute("SELECT * FROM code_repositories WHERE project_id = ? ORDER BY rowid ASC", (project_id,)).fetchall()
+        rows = db.execute("SELECT * FROM code_repositories ORDER BY rowid ASC").fetchall()
+        unit_projects = {row["id"]: row["project_id"] for row in db.execute("SELECT id, project_id FROM business_units").fetchall()}
+        bindings_rows = db.execute("SELECT * FROM code_repository_bindings ORDER BY rowid ASC").fetchall()
+        branch_rows = db.execute("SELECT * FROM code_repository_branches").fetchall()
+        index_rows = db.execute("SELECT * FROM code_repository_indexes").fetchall()
     except sqlite3.OperationalError:
         return []
-    units = _list_business_units(db, project_id)
-    valid_units = {unit["id"] for unit in units}
-    try:
-        bindings = db.execute(
-            "SELECT cru.repository_id, cru.business_unit_id FROM code_repository_units cru "
-            "JOIN code_repositories cr ON cr.id = cru.repository_id WHERE cr.project_id = ? ORDER BY cru.rowid ASC",
-            (project_id,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        bindings = []
-    units_by_repository: dict[str, list[str]] = {}
-    for binding in bindings:
-        if binding["business_unit_id"] not in valid_units:
+    branch_heads = {(row["repository_id"], row["branch"]): row for row in branch_rows}
+    indexes = {(row["repository_id"], row["commit_sha"]): row for row in index_rows}
+    bindings_by_repository: dict[str, list[Any]] = {}
+    for binding in bindings_rows:
+        if binding["business_unit_id"] not in unit_projects:
             continue
-        bucket = units_by_repository.setdefault(binding["repository_id"], [])
-        if binding["business_unit_id"] not in bucket:
-            bucket.append(binding["business_unit_id"])
+        bindings_by_repository.setdefault(binding["repository_id"], []).append(binding)
     result: list[dict[str, Any]] = []
     for row in rows:
-        unit_ids = units_by_repository.get(row["id"]) or []
-        if not unit_ids and _row_get(row, "business_unit_id") in valid_units:
-            unit_ids = [_row_get(row, "business_unit_id")]
-        index = None
-        try:
-            parsed = json.loads(_row_get(row, "index_json") or "{}")
-            if isinstance(parsed, dict) and isinstance(parsed.get("fileCount"), (int, float)) and not isinstance(parsed.get("fileCount"), bool):
-                index = parsed
-        except Exception:
-            index = None
-        result.append({
+        all_bindings = bindings_by_repository.get(row["id"]) or []
+        scoped_bindings = [binding for binding in all_bindings if unit_projects.get(binding["business_unit_id"]) == project_id]
+        if not scoped_bindings:
+            continue
+        bindings: list[dict[str, Any]] = []
+        for binding in all_bindings:
+            head = branch_heads.get((binding["repository_id"], binding["branch"]))
+            index_row = indexes.get((binding["repository_id"], head["commit_sha"])) if head else None
+            parsed_index = None
+            try:
+                parsed = json.loads(index_row["index_json"] if index_row else "")
+                if isinstance(parsed, dict) and isinstance(parsed.get("fileCount"), (int, float)) and not isinstance(parsed.get("fileCount"), bool):
+                    parsed_index = parsed
+            except Exception:
+                parsed_index = None
+            item_binding = {
+                "projectId": unit_projects.get(binding["business_unit_id"], ""),
+                "businessUnitId": binding["business_unit_id"], "branch": binding["branch"] or "",
+                "commit": head["commit_sha"] if head else "",
+                "lastIndexedAt": index_row["indexed_at"] if index_row else "",
+            }
+            if parsed_index is not None:
+                item_binding["index"] = parsed_index
+            bindings.append(item_binding)
+        primary_row = scoped_bindings[0]
+        primary = next((binding for binding in bindings if binding["projectId"] == project_id and binding["businessUnitId"] == primary_row["business_unit_id"] and binding["branch"] == primary_row["branch"]), None)
+        item = {
             "id": row["id"],
-            "projectId": row["project_id"],
+            "projectId": project_id,
             "name": row["name"],
             "path": row["path"],
             "sourceType": "remote" if _row_get(row, "source_type") == "remote" else "local",
             "remoteUrl": _row_get(row, "remote_url") or "",
-            "businessUnitId": unit_ids[0] if unit_ids else None,
-            "businessUnitIds": unit_ids,
+            "businessUnitId": primary_row["business_unit_id"],
+            "businessUnitIds": list(dict.fromkeys(binding["business_unit_id"] for binding in scoped_bindings)),
             "module": _row_get(row, "module") or "",
-            "branch": _row_get(row, "branch") or "",
+            "branch": primary_row["branch"] or "",
             "description": _row_get(row, "description") or "",
             "enabled": _row_get(row, "enabled", 1) != 0,
-            "lastIndexedAt": _row_get(row, "last_indexed_at") or "",
-            "index": index,
+            "lastIndexedAt": primary.get("lastIndexedAt", "") if primary else "",
+            "bindings": bindings,
             "createdAt": _row_get(row, "created_at") or "",
             "updatedAt": _row_get(row, "updated_at") or "",
-        })
+        }
+        if primary and primary.get("index") is not None:
+            item["index"] = primary["index"]
+        result.append(item)
     return result
 
 
@@ -905,10 +961,20 @@ def _existing_functionality_snapshot(
     for repo in _list_code_repositories(db, project_id):
         if not repo.get("enabled"):
             continue
-        scoped_units = repo.get("businessUnitIds") or []
-        if business_unit_id and scoped_units and business_unit_id not in scoped_units:
-            continue
-        repositories.append(repo)
+        for binding in repo.get("bindings") or []:
+            if binding.get("projectId") != project_id:
+                continue
+            if business_unit_id and binding.get("businessUnitId") != business_unit_id:
+                continue
+            view = {
+                **repo, "projectId": project_id, "businessUnitId": binding.get("businessUnitId"),
+                "businessUnitIds": [binding.get("businessUnitId")], "branch": binding.get("branch", ""),
+                "lastIndexedAt": binding.get("lastIndexedAt", ""), "bindings": [binding],
+            }
+            view.pop("index", None)
+            if binding.get("index") is not None:
+                view["index"] = binding["index"]
+            repositories.append(view)
     snapshot_repositories = [
         to_existing_functionality_repository(repo, repository_scope_label(repo, units)) for repo in repositories
     ]
@@ -1181,6 +1247,8 @@ def validate_brp(
     if template:
         for index, title in enumerate(_template_missing_sections(headings, template)):
             issues.append(_issue(f"brp-template-{index}", "block", f"不符合项目模板「{template.get('name')} v{template.get('version')}」：缺少章节「{title}」"))
+        for index, title in enumerate(_template_missing_outline(markdown, template)):
+            issues.append(_issue(f"brp-template-format-{index}", "warn", f"模板格式提示：未找到「{title}」相关子结构，建议按启用模板补全。"))
     else:
         for section in _missing_sections(headings, _REQUIRED_BRP_SECTIONS):
             issues.append(_issue(f"brp-missing-{section['key']}", "block", f"缺少必需章节：{section['label']}"))
@@ -1233,6 +1301,8 @@ def validate_prd(
     if template:
         for index, title in enumerate(_template_missing_sections(titles, template)):
             issues.append(_issue(f"prd-template-{index}", "block", f"不符合项目模板「{template.get('name')} v{template.get('version')}」：缺少章节「{title}」"))
+        for index, title in enumerate(_template_missing_outline(full_markdown, template)):
+            issues.append(_issue(f"prd-template-format-{index}", "warn", f"模板格式提示：未找到「{title}」相关子结构，建议按启用模板补全。"))
     else:
         for section in _missing_sections(titles, _REQUIRED_PRD_SECTIONS):
             issues.append(_issue(f"prd-missing-{section['key']}", "block", f"缺少必需章节：{section['label']}"))
@@ -1430,9 +1500,11 @@ def get_delivery_overview(
     docs = _selected_documents(db, project_id, version, details)
     repo_count = sum(
         1 for repository in _list_code_repositories(db, project_id)
-        if repository.get("enabled") and repository.get("index") and (
-            not (repository.get("businessUnitIds") or []) or version.get("businessUnitId") in (repository.get("businessUnitIds") or [])
-        )
+        if repository.get("enabled")
+        for binding in repository.get("bindings") or []
+        if binding.get("projectId") == project_id
+        and (not version.get("businessUnitId") or binding.get("businessUnitId") == version.get("businessUnitId"))
+        and binding.get("index")
     )
     brp = _get_brp(db, project_id, version.get("id"))
     prd = _get_prd(db, project_id, version.get("id"))
@@ -1684,27 +1756,33 @@ def build_generation_context(db: sqlite3.Connection, project_id: str, version_id
 # Prompts and model-output parsing / preflight
 # ---------------------------------------------------------------------------
 
-_BRP_SYSTEM_PROMPT = """你是个人产品工作台的版本变更业务说明负责人。输出的是「当前版本变更的阐述」，不是全产品手册，也不是把所有模板栏目填满的作业。只写本版本新增、修改、移除及直接影响边界，不重复整个产品存量。
+_BRP_SYSTEM_PROMPT = """你是个人产品工作台的版本变更业务说明负责人。输出的是当前版本（以输入版本范围为准）的业务需求基线（BRP），不是全产品手册。
 规则：
 1. 只依据输入中的版本目标、当前版本需求与需求点、关联文档、需求设计、已有功能摘要。事实必须回链：[来源: REQ:需求ID]、[来源: DOC:文档标题]、[来源: CODE:库名或模块名]。缺关键依据写 [TODO: 待确认：缺什么]，禁止编造角色、场景、权限、数字、流程或承诺。
-2. BRP 是版本级纯文字业务说明，不得写页面布局、控件细节、接口实现、市场规模或商业预测。BRP 与 PRD 可共用同一套项目格式；BRP 不包含原型截图或截图附录。
+2. BRP 与 PRD 使用同一套章节与格式，但 BRP 必须是纯文字业务说明：不得写页面布局、控件细节、接口实现、市场规模或商业预测，不得包含原型截图、图片或界面引用。
 3. 必须逐条覆盖当前版本需求和需求点，并说明本版本变更；保留来源之间的约束与冲突，不抹平。
-4. 格式服从项目模板：先上传的 BRP 模板，否则沿用当前项目 PRD 模板（忽略截图相关章节）；无模板时可使用精简默认结构。背景、范围、目标、角色、场景、权限、流程、数据接口、非功能、依赖风险、追溯等是可选章节，可省略、留空或写“本期不涉及”，不得为填满而编造。
-5. 对当前版本变更真正需要说明的部分：变更需求与影响、业务规则与例外、验收口径，必须写清；其余按相关性写。
-6. 只输出 Markdown 文档，不要解释或代码围栏。以 `# {项目名} · 版本 {版本号} BRP` 作为一级标题；按模板或默认章节使用二级标题。
-7. 缺依据的仅限与本次变更核心规则直接相关的缺口写 [TODO: 待确认：...]；不相关的可选栏目直接省略，不制造 TODO。"""
+4. 格式服从项目模板：项目启用自定义模板时严格按模板的章节标题与顺序输出；未启用自定义模板时使用系统初始化模板（见下）。系统初始化模板：一级章节依次为「一、适用范围」「二、业务背景」「三、限制条件」「四、需求实现」；「四、需求实现」下依次组织「1. 整体流程图」「2. 功能性需求」（按功能模块 2.1、2.2… 展开，每个模块包含 2.x.1 功能流程图、2.x.2 功能需求描述、2.x.3 优先级、2.x.4 功能属性说明）、「3. 非功能性需求」「4. 安全需求」「5. 标准规范需求」「6. 接口需求」「7. 其他要求」；标注可选的章节本期不涉及时可省略或写“本期不涉及”。
+5. 适用范围写适用用户群与业务场景；业务背景写现状（As-Is，含现有功能与原逻辑）、问题与目标；限制条件写本期不做、约束、假设与依赖；需求实现写清业务流程（纯文字步骤或表格）、功能规则、字段口径、状态流转、边界与异常、角色与权限、优先级与接口需求。不要为了填满可选章节而编造。
+6. 流程图、状态流转用编号步骤或表格文字描述；规则、字段口径、计算方式、校验与优先级用清单或表格写清，保证可验证。纯文字不等于可以省略结构化的口径与规则。
+7. 只输出 Markdown 文档，不要解释或代码围栏。以 `# {项目名} · 版本 {版本号} BRP` 作为一级标题；按模板或默认章节使用二级标题（如 `## 一、适用范围`）。
+8. 缺依据的仅限与本次变更核心规则直接相关的缺口写 [TODO: 待确认：...]；不相关的可选栏目直接省略，不制造 TODO。"""
 
-_PRD_SYSTEM_PROMPT = """你是个人产品工作台的版本变更交付规格负责人。输出的是「当前版本变更」的开发讨论规格，不是全量产品说明。只承接与当前版本变化直接相关的业务基线、需求设计、文档与版本原型。
+_PRD_SYSTEM_PROMPT = """你是个人产品工作台的版本变更交付规格负责人。输出的是当前版本（以输入版本范围为准）的 PRD，不是全量产品手册。只承接与当前版本变化直接相关的业务基线、需求设计、文档与版本原型。
 规则：
 1. 只能依据输入中的 BRP、当前版本需求与需求点、需求设计、关联文档、已有功能摘要。事实、规则、数据、权限必须回链：[来源: REQ:需求ID]、[来源: BRP:章节]、[来源: DOC:文档标题]、[来源: CODE:库名]。缺关键资料标 [TODO: 待确认：...]，禁止编造字段、接口、权限、指标、性能阈值或上线结论。
 2. 每条输入需求及其每个需求点必须出现在 PRD 中并可追踪，不得遗漏或合并不见。需求点有版本归属时优先尊重。
-3. 以当前版本变化为中心组织内容。正常、边界、失败与恢复只在适用的流程中说明；角色、场景、权限、数据接口、非功能、依赖风险、追溯矩阵等都是可选章节，本期不涉及即可省略、留空或写“本期不涉及”，不要套话、不要为了填满而编造。
-4. 固定格式的背景、范围、目标章节可以保留标题并留空或省略，不作为强制内容。重点是本次变更的需求、规则、异常和可测试的验收标准。
+3. 以当前版本为边界组织内容，不重写全产品存量。文档按项目模板的章节与顺序组织；未启用自定义模板时使用系统初始化模板：一级章节依次为「一、适用范围」「二、业务背景」「三、限制条件」「四、需求实现」；「四、需求实现」下依次组织「1. 整体流程图」「2. 功能性需求」「3. 非功能性需求（可选）」「4. 安全需求（可选）」「5. 标准规范需求（可选）」「6. 接口需求」「7. 其他要求（可选）」。
+4. 「四、需求实现」的具体格式：
+   - 整体流程图：1.1 功能说明、1.2 业务流程图、1.3 各类型流程说明；流程用编号步骤或表格文字描述。
+   - 功能性需求：按功能模块 2.1、2.2… 展开，每个模块包含 2.x.1 功能流程图、2.x.2 功能需求描述、2.x.3 优先级、2.x.4 功能属性说明。功能需求描述按需覆盖：主页面查询条件（表：查询条件 | 控件 | 匹配方式 | 说明）、列表字段（表：列表字段 | 说明）、操作按钮（表：操作按钮 | 位置 | 可用条件 / 说明）、子页面与字段口径（表：字段 | 口径）、校验规则（表：校验项 | 规则 | 不通过时）、状态与流转（表：状态 | 可执行操作 | 流转）。
+   - 优先级：表（功能点 | 优先级 | 说明）；功能属性说明：写清规则、口径、流程、权限、数据来源与例外。
+   - 非功能性需求（可选）：可靠性、性能要求、易用性等；安全需求（可选）、标准规范需求（可选）、其他要求（可选）本期不涉及时可省略或写“本期不涉及”。
+   - 接口需求：硬件接口、软件接口（表：接口 | 说明）；本期不涉及写“本期不涉及”，不编造接口。
 5. 截图以当前版本原型为准，界面需求在正文用 [原型截图：{screenTitle}] 标注，由工作台后续绑定；无界面或本期不涉及可不用截图，不编造 UI 或后端能力。
 6. 只输出合法 JSON 对象，不要 Markdown 代码围栏或解释：
 {"title":"版本号 + PRD 标题","version":"v1.0","sections":[{"id":"s1","title":"...","body":"Markdown 正文，可为空","sourceRefs":["REQ:需求ID"],"requirementPointIds":["需求点ID"],"openQuestions":["待确认问题"]}]}
-7. 有项目模板时按项目模板的标题与顺序输出；无模板时默认参考：1. 版本目标与范围；2. 业务背景与 BRP 承接；3. 角色与权限；4. 业务流程与用户旅程；5. 功能需求；6. 业务规则与异常处理；7. 数据与接口；8. 非功能需求；9. 验收标准；10. 依赖、风险与发布；11. 追溯矩阵。其中目标 / 范围 / 背景 / 角色 / 权限 / 流程 / 数据接口 / 非功能 / 风险发布 / 追溯均为可选，可以留空或省略；至少要有本次变更需求与验收。
-8. 在适用的功能需求章节按需求逐条写清：需求点、规则、边界与异常、来源；若模板提供追溯矩阵，用表格列出 需求ID | 需求点 | 页面/截图 | 验收项 | 来源；如本期不涉及角色权限等，不强制生成对应表格。"""
+7. 有项目模板时按项目模板的标题与顺序输出；无模板时系统初始化模板的 sections 为四个一级章节（适用范围、业务背景、限制条件、需求实现），每个一级章节的正文用 Markdown 子标题与表格承载上述子结构；至少要有需求实现（功能性需求、规则、异常与验收）。
+8. 在适用的功能需求章节按需求逐条写清：需求点、规则、边界与异常、来源；模板涉及的表格按模块给出，不涉及的项写“本期不涉及”，不要编造；若模板提供追溯矩阵，用表格列出 需求ID | 需求点 | 页面/截图 | 验收项 | 来源。"""
 
 
 def _template_instruction(kind: str, template: Mapping[str, Any] | None) -> str:
@@ -1721,15 +1799,36 @@ def _template_instruction(kind: str, template: Mapping[str, Any] | None) -> str:
     )
     inherited = "（BRP 未单独上传模板，沿用 PRD 格式并排除截图章节）" if kind == "BRP" and str(template.get("name") or "").startswith("沿用 PRD 格式") else ""
     directive = (
-        "BRP 请按这些二级标题输出（截图相关章节已排除）；标为可选的章节可留空或省略，不要编造。"
+        "BRP 请按这些章节标题输出（保持纯文字，不包含截图或图片；截图相关章节已排除）；标为可选的章节可留空或省略，不要编造。"
         if kind == "BRP"
-        else "PRD 的 sections 请按以上标题与顺序输出；标为可选的章节可留空或省略，不要编造。"
+        else "PRD 的 sections 请按以上标题与顺序输出，正文按下方模板子结构组织；标为可选的章节可留空或省略，不要编造。"
     )
+    outline = template.get("outline") or []
+    outline_lines: list[str] = []
+    for item in outline:
+        if not isinstance(item, Mapping):
+            continue
+        level = int(item.get("level") or 2)
+        indent = "  " * max(0, min(level - 2, 3))
+        suffix = "（可选，可留空或省略）" if item.get("required") is False else ""
+        outline_lines.append(f"{indent}- {item.get('title', '')}{suffix}")
+    outline_block = (
+        "\n模板正文子结构（按此层级组织；标注可选的子章节可留空或省略，本期不涉及可写“本期不涉及”）：\n"
+        + "\n".join(outline_lines)
+    ) if outline_lines else ""
+    table_headers = [
+        row for row in (template.get("tableHeaders") or [])
+        if isinstance(row, (list, tuple)) and len(row) > 1
+    ]
+    table_block = (
+        "\n模板表格列参考（仅沿用列结构与格式，不代表业务事实或数据）：\n"
+        + "\n".join("- " + " | ".join(str(cell) for cell in row) for row in table_headers[:12])
+    ) if table_headers else ""
     terminology = template.get("terminology") or []
     term_line = f"\n模板术语参考（仅术语，不是事实）：{'、'.join(str(term) for term in terminology)}" if terminology else ""
     return (
         f"\n\n【本项目专用格式，优先于上文默认章节建议】项目启用格式「{template.get('name')} v{template.get('version')}」{inherited}：\n"
-        f"{titles}\n{directive}只强制覆盖当前版本需求、需求点及核心变更规则 / 验收。{term_line}"
+        f"{titles}\n{directive}{outline_block}{table_block}必须逐条覆盖当前版本需求、需求点，写清核心规则、异常与可验证的验收口径。{term_line}"
     )
 
 
@@ -1887,34 +1986,66 @@ def build_local_brp_draft(context: Mapping[str, Any], brp_excerpt: str | None = 
     existing = context.get("existingFunctionality") or {}
     lines: list[str] = [
         f"# {project.get('name', '')} · 版本 {version.get('label', '')} BRP", "",
-        f"> 版本：{unit_name} / {version.get('label', '')} · 本地结构化草稿（未调用模型）", "",
+        f"> 版本：{unit_name} / {version.get('label', '')} · 本地结构化草稿（未调用模型）· 纯文字业务基线", "",
     ]
-    lines.extend([
-        "## 1. 背景与问题", "",
-        project.get("summary") or "（本期未提供背景补充，可留空。背景是可选骨架章节。）", "",
-        version.get("summary") or "（本期未提供版本背景补充，可留空。）", "",
-    ])
-    lines.extend([
-        "## 2. 版本目标与收益", "",
-        f"- 版本目标：{version.get('summary') or '（本期未提供目标补充，可留空；仅阐述当前版本变更。）'}", "",
-    ])
-    lines.extend(["## 3. 范围与不做项", "", "### 3.1 本期范围", ""])
-    lines.extend(f"- {requirement.get('title', '')}（{requirement.get('priority', '')}）" for requirement in requirements)
-    lines.extend([
-        "", "### 3.2 不在本期范围", "",
-        "- 本期未提供明确不做项，可留空；不把未列入本版本需求清单的内容自动视为承诺。", "",
-    ])
-    lines.extend(["## 4. 角色与场景", "", "本期未提供角色、场景补充；本次版本变更如不涉及，可留空，不作为强制项。", ""])
-    lines.extend(["## 5. 业务能力与需求", ""])
+    lines.extend(["## 一、适用范围", ""])
+    lines.append(f"- 适用项目 / 业务单元 / 版本：{project.get('name', '')} / {unit_name} / {version.get('label', '')}")
+    lines.append("- 适用用户群与角色：[TODO: 待确认：补充本版本涉及的业务角色与权限边界。]")
+    if requirements:
+        lines.append("- 适用业务场景：")
+        lines.extend(f"  - {requirement.get('title', '')}" for requirement in requirements)
+    else:
+        lines.append("- 适用业务场景：当前版本尚未关联需求。")
+    lines.append("")
+    lines.extend(["## 二、业务背景", ""])
+    lines.append(project.get("summary") or "[TODO: 待确认：项目背景补充。]")
+    lines.append("")
+    lines.append(version.get("summary") or "[TODO: 待确认：版本目标补充。]")
+    if existing.get("indexedRepositories") or existing.get("summary"):
+        lines.extend(["", "### 现有功能与原逻辑（As-Is）", ""])
+        lines.append((existing.get("summary") or "未提供已有功能与原逻辑补充。")[:3000])
+        if existing.get("matches"):
+            lines.extend(f"- 已有功能参考：{match}" for match in existing["matches"][:6])
+    lines.append("")
+    lines.extend(["## 三、限制条件", ""])
+    lines.append("- 本期范围：仅覆盖下列需求与需求点，不自动把未列入本版本的内容视为承诺。")
+    lines.extend(f"  - {requirement.get('title', '')}（{requirement.get('priority', '')}）" for requirement in requirements)
+    lines.append("- 不在本期范围 / 约束 / 假设 / 依赖：[TODO: 待确认：补充本期不做项、约束与外部依赖。]")
+    lines.append("- 纯文字 BRP：不包含页面布局、控件细节、接口实现、原型截图或商业化市场分析预测。")
+    lines.append("")
+    lines.extend(["## 四、需求实现", "", "### 1. 整体流程图", "", "#### 1.1 功能说明", ""])
+    lines.append(
+        "本版本按需求范围实现以下业务能力："
+        + "、".join(str(requirement.get("title", "")) for requirement in requirements) + "。"
+    )
+    lines.extend(["", "#### 1.2 业务流程图", ""])
+    with_flow = [req for req in requirements if req.get("designFlows") or req.get("designFlow")]
+    if with_flow:
+        for requirement in with_flow:
+            steps = requirement.get("designFlows") or [requirement.get("designFlow") or ""]
+            lines.append(f"{requirement.get('title', '')}：")
+            lines.extend(f"{index + 1}. {step}" for index, step in enumerate(step for step in steps if step))
+            lines.append("")
+    else:
+        lines.extend(["[TODO: 待确认：补充端到端业务流程步骤。]", ""])
+    lines.extend(["#### 1.3 各类型流程说明", "", "| 业务类型 | 流程说明 | 来源 |", "| --- | --- | --- |"])
     for requirement in requirements:
+        steps = requirement.get("designFlows") or ([requirement.get("designFlow")] if requirement.get("designFlow") else [])
+        flow_text = " → ".join(str(step) for step in steps if step) or "[TODO: 待确认]"
+        lines.append(f"| {requirement.get('title', '')} | {flow_text} | [来源: REQ:{requirement.get('id', '')}] |")
+    lines.append("")
+    lines.extend(["### 2. 功能性需求", ""])
+    for index, requirement in enumerate(requirements, 1):
         points = requirement.get("points") or []
-        lines.extend([
-            f"### {requirement.get('title', '')}", "",
-            f"- 需求编号：{requirement.get('requirementNo') or requirement.get('id', '')}",
-            f"- 优先级：{requirement.get('priority', '')}",
-            f"- 需求说明：{requirement.get('summary') or '[TODO: 待确认：需求背景、目标与边界]'}",
-            f"- 来源：[来源: REQ:{requirement.get('id', '')}]",
-        ])
+        lines.extend([f"#### 2.{index} {requirement.get('title', '')}", "", f"##### 2.{index}.1 功能流程图", ""])
+        steps = requirement.get("designFlows") or ([requirement.get("designFlow")] if requirement.get("designFlow") else [])
+        if steps:
+            lines.extend(f"{step_index + 1}. {step}" for step_index, step in enumerate(step for step in steps if step))
+        else:
+            lines.append("[TODO: 待确认：补充本模块业务流程步骤。]")
+        lines.extend(["", f"##### 2.{index}.2 功能需求描述", ""])
+        lines.append(f"- 需求编号：{requirement.get('requirementNo') or requirement.get('id', '')}")
+        lines.append(f"- 需求说明：{requirement.get('summary') or '[TODO: 待确认：需求背景、目标与边界]'}")
         if points:
             lines.append("- 需求点：")
             for point in points:
@@ -1922,59 +2053,28 @@ def build_local_brp_draft(context: Mapping[str, Any], brp_excerpt: str | None = 
                 lines.append(f"  - {point.get('title', '')}{f'：{detail}' if detail else ''}")
         else:
             lines.append("- 需求点：[TODO: 待确认：该需求尚未拆解为可独立验收的需求点]")
-        lines.append("")
-    lines.extend(["## 6. 业务流程", ""])
-    with_flow = [requirement for requirement in requirements if requirement.get("designFlows") or requirement.get("designFlow")]
-    if with_flow:
-        for requirement in with_flow:
-            flows = requirement.get("designFlows") or []
-            steps = flows if flows else [requirement.get("designFlow") or ""]
-            flow_text = "\n".join(f"- {step}" for step in steps) or "[TODO: 待确认：补充端到端流程]"
-            lines.extend([
-                f"### {requirement.get('title', '')}", "", flow_text, "",
-                f"来源：[来源: REQ:{requirement.get('id', '')}]", "",
-            ])
-    else:
-        lines.extend(["（本期未提供流程设计；流程是可选骨架章节，如不涉及可留空。）", ""])
-    lines.extend(["## 7. 业务规则与例外", ""])
-    with_rule = [requirement for requirement in requirements if requirement.get("designLogic") or requirement.get("designImpacts")]
-    if with_rule:
-        for requirement in with_rule:
-            impacts = requirement.get("designImpacts") or []
-            rule_text = requirement.get("designLogic") or "\n".join(
-                f"- {impact.get('dimension', '')}：{impact.get('detail', '')}（{impact.get('status', '')}）" for impact in impacts
+        rules_text = requirement.get("designLogic")
+        if not rules_text and requirement.get("designImpacts"):
+            rules_text = "\n".join(
+                f"- {impact.get('dimension', '')}：{impact.get('detail', '')}（{impact.get('status', '')}）"
+                for impact in requirement.get("designImpacts") or []
             )
-            lines.extend([
-                f"### {requirement.get('title', '')}", "", rule_text, "",
-                f"来源：[来源: REQ:{requirement.get('id', '')}]", "",
-            ])
-    else:
-        lines.extend(["[TODO: 待确认：请补充业务规则、约束、计算口径、权限边界与例外。]", ""])
-    existing_text = (
-        existing.get("summary") or "（未提供已有功能与原逻辑补充。）"
-        if existing.get("indexedRepositories")
-        else "（当前尚未加载代码库索引；如需对照已有功能可在代码库页加载后重新生成。本节非强制。）"
-    )
-    lines.extend(["## 8. 现有功能、依赖与风险", "", existing_text, ""])
-    if existing.get("matches"):
-        lines.extend(f"- 已有功能参考：{match}" for match in existing["matches"][:6])
-        lines.append("")
-    lines.extend(["## 9. 验收口径", ""])
-    for requirement in requirements:
-        points = requirement.get("points") or []
-        lines.extend([f"### {requirement.get('title', '')}", ""])
-        if points:
-            lines.append("\n".join(
-                f"- {point.get('title', '')}：{point.get('detail') or '[TODO: 待确认：可测试的验收条件]'}" for point in points
-            ))
-        else:
-            lines.append(f"- [TODO: 待确认：为「{requirement.get('title', '')}」补充可验证验收标准]")
+        lines.append(f"- 业务规则与口径：{rules_text or '[TODO: 待确认：补充业务规则、字段口径与例外。]'}")
+        lines.extend(["", f"##### 2.{index}.3 优先级", "", "| 功能点 | 优先级 | 说明 |", "| --- | --- | --- |"])
+        lines.append(f"| {requirement.get('title', '')} | {requirement.get('priority', '')} | [来源: REQ:{requirement.get('id', '')}] |")
+        lines.extend(["", f"##### 2.{index}.4 功能属性说明", "", "| 属性 | 说明 |", "| --- | --- |"])
+        lines.append(f"| 业务规则 | {requirement.get('designLogic') or '[TODO: 待确认]'} |")
+        for impact in requirement.get("designImpacts") or []:
+            lines.append(f"| {impact.get('dimension', '')} | {impact.get('detail', '')}（{impact.get('status', '')}） |")
+        lines.append(f"| 来源 | [来源: REQ:{requirement.get('id', '')}] |")
         lines.append("")
     lines.extend([
-        "## 10. 待确认事项", "",
-        "- [TODO: 待确认：角色、场景与不做的范围。]",
-        "- [TODO: 待确认：业务规则例外、依赖与可量化收益。]",
-        "- [TODO: 待确认：未确认需求点与验收口径。]", "",
+        "### 3. 非功能性需求（可选）", "", "本期未提供可靠性、性能要求与易用性补充；如不涉及可写“本期不涉及”，不虚构阈值。", "",
+        "### 4. 安全需求（可选）", "", "本期未提供安全需求补充；如不涉及可写“本期不涉及”。", "",
+        "### 5. 标准规范需求（可选）", "", "本期未提供标准规范需求补充；如不涉及可写“本期不涉及”。", "",
+        "### 6. 接口需求", "", "#### 6.1 硬件接口", "", "本期未提供硬件接口需求；如不涉及写“本期不涉及”，不编造接口。", "",
+        "#### 6.2 软件接口", "", "本期未提供软件接口需求；如不涉及写“本期不涉及”，不编造接口。", "",
+        "### 7. 其他要求（可选）", "", "本期未提供其他要求补充；如不涉及可写“本期不涉及”。", "",
     ])
     return "\n".join(lines)
 
@@ -1987,156 +2087,144 @@ def build_local_prd_draft(db: sqlite3.Connection, context: Mapping[str, Any]) ->
     requirements = context.get("requirements") or []
     existing = _get_prd(db, project.get("id", ""), version.get("id", ""))
     brp = str(context.get("brpExcerpt") or "").strip()
-    risks = _list_risk_items(db, project.get("id", ""), version.get("id", ""))[:8]
 
-    def screen_suffix() -> str:
-        prototype = context.get("prototype") or {}
-        return "、".join((prototype.get("screens") or [])[:2]) or "[待截图]"
+    def flow_steps(requirement: Mapping[str, Any]) -> list[str]:
+        flows = requirement.get("designFlows") or []
+        if flows:
+            return [str(step) for step in flows if step]
+        if requirement.get("designFlow"):
+            return [str(requirement.get("designFlow"))]
+        return []
 
-    trace_rows: list[str] = []
-    for requirement in requirements:
-        points = requirement.get("points") or []
-        effective_points = points if points else [{
-            "id": f"{requirement.get('id', '')}-all",
-            "title": requirement.get("title", ""),
-            "detail": requirement.get("summary", ""),
-            "status": "待确认",
-        }]
-        for point in effective_points:
-            trace_rows.append(
-                f"| {requirement.get('requirementNo') or requirement.get('id', '')} | {point.get('title', '')} | {screen_suffix()} | "
-                f"验收：{point.get('title', '')}符合预期并通过人工评审 | [来源: REQ:{requirement.get('id', '')}] |"
-            )
+    scope_lines = [
+        f"- 适用项目 / 业务单元 / 版本：{project.get('name', '')} / {unit_name} / {version.get('label', '')}",
+        "- 适用用户群：[TODO: 待确认：补充本版本涉及的业务角色与权限边界。]",
+    ]
+    if requirements:
+        scope_lines.append("- 适用业务场景：")
+        scope_lines.extend(f"  - {requirement.get('title', '')}" for requirement in requirements)
+    else:
+        scope_lines.append("- 适用业务场景：当前版本尚未关联需求。")
 
-    def s3_body() -> str:
-        impacts: list[str] = []
-        for requirement in requirements:
-            matching = [
-                impact for impact in requirement.get("designImpacts") or []
-                if re.search(r"权限|角色", str(impact.get("dimension") or ""))
-            ]
-            if not matching:
-                continue
-            impacts.append(f"- {requirement.get('title', '')}：[来源: REQ:{requirement.get('id', '')}]")
-            for impact in matching:
-                impacts.append(f"  - {impact.get('detail', '')}（{impact.get('status', '')}）")
-        return "\n".join([
-            "本期未提供完整角色、场景与权限清单。本次版本变更如不涉及这些内容，本节可留空（非强制）；如涉及，才需补充角色、数据范围与可执行操作。",
-            "",
-            *impacts,
+    background_lines = [
+        project.get("summary") or "[TODO: 待确认：项目背景补充。]",
+        "",
+        version.get("summary") or "[TODO: 待确认：版本目标补充。]",
+    ]
+    if brp:
+        background_lines.extend([
+            "", "### BRP 承接（当前版本业务基线）", "",
+            "> " + re.sub(r"\n+", "\n> ", brp),
+            "", f"来源：[来源: BRP:版本 {version.get('label', '')}]",
         ])
 
-    def s4_body() -> str:
-        with_flow = [requirement for requirement in requirements if requirement.get("designFlows") or requirement.get("designFlow")]
-        if not with_flow:
-            return "（本期未提供流程设计；流程是可选骨架章节，如不涉及可留空，不强制补充。）"
-        blocks: list[str] = []
+    constraint_lines = [
+        "- 本期范围：仅覆盖下列需求与需求点，不自动把未列入本版本的内容视为承诺。",
+    ]
+    constraint_lines.extend(f"  - {requirement.get('title', '')}（{requirement.get('priority', '')}）" for requirement in requirements)
+    constraint_lines.extend([
+        "- 不在本期范围 / 约束 / 假设 / 依赖：[TODO: 待确认：补充本期不做项、约束与外部依赖。]",
+        "- 金额 / 数值精度与编码规范以项目模板与平台规范为准；未确认时按 [TODO: 待确认] 标注。",
+    ])
+
+    implementation: list[str] = ["### 1. 整体流程图", "", "#### 1.1 功能说明", ""]
+    implementation.append(
+        "本版本按需求范围实现以下业务能力："
+        + "、".join(str(requirement.get("title", "")) for requirement in requirements) + "。"
+    )
+    implementation.extend(["", "#### 1.2 业务流程图", ""])
+    with_flow = [requirement for requirement in requirements if flow_steps(requirement)]
+    if with_flow:
         for requirement in with_flow:
-            flows = requirement.get("designFlows") or []
-            steps = flows if flows else [requirement.get("designFlow") or ""]
-            flow_lines = "\n".join(f"{index + 1}. {step}" for index, step in enumerate(steps))
-            blocks.append(
-                f"### {requirement.get('title', '')}\n\n{flow_lines}\n\n来源：[来源: REQ:{requirement.get('id', '')}]"
-            )
-        return "\n\n".join(blocks)
-
-    def s5_body() -> str:
-        blocks: list[str] = []
-        for index, requirement in enumerate(requirements):
-            points = requirement.get("points") or []
-            if points:
-                point_lines = "\n".join(
-                    f"- **{point.get('title', '')}**：{point.get('detail') or '[TODO: 待确认：规则、字段与异常]'}"
-                    f"（来源：[来源: REQ:{requirement.get('id', '')}]，需求点 {point_index + 1}）"
-                    for point_index, point in enumerate(points)
-                )
-            else:
-                point_lines = "- [TODO: 待确认：尚未拆解需求点，请补全功能规则、字段与验收。]"
-            blocks.append(
-                f"### 5.{index + 1} {requirement.get('title', '')}\n\n"
-                f"- 需求编号：{requirement.get('requirementNo') or requirement.get('id', '')}\n"
-                f"- 优先级：{requirement.get('priority', '')}\n"
-                f"- 需求背景：{requirement.get('designLogic') or requirement.get('designFlow') or '[TODO: 待确认：需求背景与现状]'}\n"
-                f"- 需求说明：{requirement.get('summary') or '[TODO: 待确认：需求说明]'}\n\n"
-                "**需求点与规则**\n\n"
-                f"{point_lines}\n\n"
-                "**异常与恢复**\n\n"
-                f"- [TODO: 待确认：针对「{requirement.get('title', '')}」补充无权限、校验失败、重复提交、结果未知时的恢复与提示。]\n\n"
-                "**页面截图**\n\n"
-                f"- [原型截图：{requirement.get('title', '')}]\n\n"
-                f"来源：[来源: REQ:{requirement.get('id', '')}]"
-            )
-        return "\n\n".join(blocks)
-
-    def s6_body() -> str:
-        lines: list[str] = []
-        for requirement in requirements:
-            lines.extend([f"### {requirement.get('title', '')}", ""])
-            lines.append(
-                f"- 设计逻辑：{requirement.get('designLogic')}"
-                if requirement.get("designLogic")
-                else "- [TODO: 待确认：补充业务规则、状态流转和边界条件。]"
-            )
-            for impact in requirement.get("designImpacts") or []:
-                if re.search(r"权限|角色", str(impact.get("dimension") or "")):
-                    continue
-                lines.append(f"- {impact.get('dimension', '')}：{impact.get('detail', '')}（{impact.get('status', '')}）")
-            lines.extend([f"- 来源：[来源: REQ:{requirement.get('id', '')}]", ""])
-        lines.append("统一异常要求：[TODO: 待确认：逐项确认无权限、非法输入、重复提交、网络/依赖失败、并发冲突与数据回滚范围。]")
-        return "\n".join(lines)
-
-    def s9_body() -> str:
-        blocks: list[str] = []
-        for requirement in requirements:
-            points = requirement.get("points") or []
-            if points:
-                point_lines = "\n".join(
-                    f"- AC-{requirement.get('title', '')[:4]}-{index + 1}（{point.get('title', '')}）：前置条件满足时，执行对应操作应得到"
-                    f"「{point.get('detail') or '符合需求约定'}」的结果，并能从页面或下游读取确认；异常路径提示明确且保留可恢复状态。"
-                    f"来源：[来源: REQ:{requirement.get('id', '')}]"
-                    for index, point in enumerate(points)
-                )
-            else:
-                point_lines = f"- [TODO: 待确认：为「{requirement.get('title', '')}」补充可测试的验收标准。]"
-            blocks.append(f"### {requirement.get('title', '')}\n\n{point_lines}")
-        return "\n\n".join(blocks)
-
-    if brp:
-        brp_body = (
-            "以下内容承接当前版本 BRP，只作为规格输入，不替代 BRP：\n\n> "
-            + re.sub(r"\n+", "\n> ", brp)
-            + f"\n\n来源：[来源: BRP:版本 {version.get('label', '')}]"
-        )
+            implementation.append(f"{requirement.get('title', '')}：")
+            implementation.extend(f"{index + 1}. {step}" for index, step in enumerate(flow_steps(requirement)))
+            implementation.append("")
     else:
-        brp_body = "[TODO: 待确认：当前版本尚无 BRP，请先生成并确认 BRP 业务基线。]"
-    risks_body = "\n".join(
-        f"- [{risk.get('severity', '')}] {risk.get('title', '')}：{risk.get('detail', '')}"
-        + (f"；建议：{risk.get('suggestion')}" if risk.get("suggestion") else "")
-        for risk in risks
-    ) if risks else "（本期未提供依赖、风险与发布补充；该章节可选，可留空。）"
-    sections: list[dict[str, Any]] = [
-        {
-            "id": "s1", "title": "1. 版本目标与范围",
-            "body": "\n".join([
-                f"- 版本：{unit_name} / {version.get('label', '')}",
-                f"- 版本目标：{version.get('summary') or '（本期未提供目标补充，可留空；本文只阐述当前版本变更。）'}",
-                "",
-                "本期范围：",
-                *[f"- {requirement.get('title', '')}（{requirement.get('priority', '')}）" for requirement in requirements],
-                "",
-                "不在本期范围 / 约束：本期未提供明确不做项，可留空（背景、目标、范围为可选骨架章节）。",
-            ]),
-        },
-        {"id": "s2", "title": "2. 业务背景与 BRP 承接", "body": brp_body},
-        {"id": "s3", "title": "3. 角色与权限", "body": s3_body()},
-        {"id": "s4", "title": "4. 业务流程与用户旅程", "body": s4_body()},
-        {"id": "s5", "title": "5. 功能需求", "body": s5_body()},
-        {"id": "s6", "title": "6. 业务规则与异常处理", "body": s6_body()},
-        {"id": "s7", "title": "7. 数据与接口", "body": "（本期未提供数据模型、字段约束或接口补充；数据与接口是可选骨架章节，如本次变更不涉及可留空，不编造接口。）"},
-        {"id": "s8", "title": "8. 非功能需求", "body": "（本期未提供性能、可用性、兼容性等补充；非功能是可选骨架章节，不涉及可留空，不虚构 SLA、QPS 或数据量。）"},
-        {"id": "s9", "title": "9. 验收标准", "body": s9_body()},
-        {"id": "s10", "title": "10. 依赖、风险与发布", "body": risks_body},
-        {"id": "s11", "title": "11. 追溯矩阵", "body": "\n".join(["| 需求 | 需求点 | 原型页面/截图 | 验收项 | 来源 |", "| --- | --- | --- | --- | --- |", *trace_rows])},
+        implementation.extend(["[TODO: 待确认：补充端到端业务流程步骤。]", ""])
+    implementation.extend(["#### 1.3 各类型流程说明", "", "| 业务类型 | 流程说明 | 来源 |", "| --- | --- | --- |"])
+    for requirement in requirements:
+        flow_text = " → ".join(flow_steps(requirement)) or "[TODO: 待确认]"
+        implementation.append(f"| {requirement.get('title', '')} | {flow_text} | [来源: REQ:{requirement.get('id', '')}] |")
+    implementation.extend(["", "### 2. 功能性需求", ""])
+    for index, requirement in enumerate(requirements, 1):
+        points = requirement.get("points") or []
+        implementation.extend([
+            f"#### 2.{index} {requirement.get('title', '')}", "",
+            f"##### 2.{index}.1 功能流程图", "",
+        ])
+        steps = flow_steps(requirement)
+        if steps:
+            implementation.extend(f"{step_index + 1}. {step}" for step_index, step in enumerate(steps))
+        else:
+            implementation.append("[TODO: 待确认：补充本模块业务流程步骤。]")
+        implementation.extend(["", f"##### 2.{index}.2 功能需求描述", ""])
+        implementation.append(f"- 需求编号：{requirement.get('requirementNo') or requirement.get('id', '')}")
+        implementation.append(f"- 需求说明：{requirement.get('summary') or '[TODO: 待确认：需求说明]'}")
+        if points:
+            implementation.append("- 需求点：")
+            for point in points:
+                detail = point.get("detail") or ""
+                implementation.append(f"  - {point.get('title', '')}{f'：{detail}' if detail else ''}")
+        else:
+            implementation.append("- 需求点：[TODO: 待确认：尚未拆解需求点，请补全功能规则、字段与验收。]")
+        implementation.extend([
+            "",
+            "| 查询条件 | 控件 | 匹配方式 | 说明 |",
+            "| --- | --- | --- | --- |",
+            f"| [TODO: 待确认：查询条件] | [TODO: 待确认：控件] | [TODO: 待确认：匹配方式] | 需求「{requirement.get('title', '')}」 |",
+            "",
+            "| 列表字段 | 说明 |",
+            "| --- | --- |",
+            f"| [TODO: 待确认：列表字段] | 需求「{requirement.get('title', '')}」的列表口径 |",
+            "",
+            "| 操作按钮 | 位置 | 可用条件 / 说明 |",
+            "| --- | --- | --- |",
+            "| [TODO: 待确认：操作按钮] | [TODO: 待确认：位置] | 按状态与权限控制 |",
+            "",
+            "| 字段 | 口径 |",
+            "| --- | --- |",
+            f"| [TODO: 待确认：关键字段] | {requirement.get('designLogic') or '[TODO: 待确认：字段口径与计算规则]'} |",
+            "",
+            "| 校验项 | 规则 | 不通过时 |",
+            "| --- | --- | --- |",
+            "| [TODO: 待确认：校验项] | [TODO: 待确认：校验规则] | [TODO: 待确认：提示与停留位置] |",
+            "",
+            "| 状态 | 可执行操作 | 流转 |",
+            "| --- | --- | --- |",
+            "| [TODO: 待确认：状态] | [TODO: 待确认：操作] | [TODO: 待确认：流转] |",
+            "",
+            f"界面截图：[原型截图：{requirement.get('title', '')}]",
+            "",
+            f"来源：[来源: REQ:{requirement.get('id', '')}]",
+            "",
+            f"##### 2.{index}.3 优先级", "",
+            "| 功能点 | 优先级 | 说明 |",
+            "| --- | --- | --- |",
+            f"| {requirement.get('title', '')} | {requirement.get('priority', '')} | [来源: REQ:{requirement.get('id', '')}] |",
+            "",
+            f"##### 2.{index}.4 功能属性说明", "",
+            f"- 业务规则：{requirement.get('designLogic') or '[TODO: 待确认：业务规则、状态流转与边界条件。]'}",
+        ])
+        for impact in requirement.get("designImpacts") or []:
+            implementation.append(f"- {impact.get('dimension', '')}：{impact.get('detail', '')}（{impact.get('status', '')}）")
+        implementation.extend([
+            "- 异常与恢复：[TODO: 待确认：无权限、校验失败、重复提交、结果未知时的恢复与提示。]",
+            f"- 来源：[来源: REQ:{requirement.get('id', '')}]",
+            "",
+        ])
+    implementation.extend([
+        "### 3. 非功能性需求（可选）", "", "本期未提供可靠性、性能要求与易用性补充；如不涉及可写“本期不涉及”，不虚构 SLA、QPS 或数据量。", "",
+        "### 4. 安全需求（可选）", "", "本期未提供安全需求补充；如不涉及可写“本期不涉及”。", "",
+        "### 5. 标准规范需求（可选）", "", "本期未提供标准规范需求补充；如不涉及可写“本期不涉及”。", "",
+        "### 6. 接口需求", "", "#### 6.1 硬件接口", "", "本期未提供硬件接口需求；如不涉及写“本期不涉及”，不编造接口。", "",
+        "#### 6.2 软件接口", "", "| 接口 | 说明 |", "| --- | --- |", "| [TODO: 待确认：接口] | [TODO: 待确认：接口说明] |", "",
+        "### 7. 其他要求（可选）", "", "本期未提供其他要求补充；如不涉及可写“本期不涉及”。", "",
+    ])
+    sections = [
+        {"id": "s1", "title": "一、适用范围", "body": "\n".join(scope_lines)},
+        {"id": "s2", "title": "二、业务背景", "body": "\n".join(background_lines)},
+        {"id": "s3", "title": "三、限制条件", "body": "\n".join(constraint_lines)},
+        {"id": "s4", "title": "四、需求实现", "body": "\n".join(implementation)},
     ]
     return {
         "title": f"版本 {version.get('label', '')} PRD",

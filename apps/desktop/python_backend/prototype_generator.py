@@ -101,7 +101,7 @@ def _classify_screen(title):
         return "dashboard"
     if re.search(r"设置|配置", value):
         return "settings"
-    if re.search(r"检索|查询|搜索|列表|清单", value):
+    if re.search(r"检索|查询|搜索|列表|清单|明细|详情|配车|分配|调度|调拨|发运|出库|入库|盘点|对账|结算|变更|调整|取消|转订单|跟踪", value):
         return "list"
     if re.search(r"提交|申请|录入|表单|新增|编辑|填写", value):
         return "form"
@@ -110,6 +110,279 @@ def _classify_screen(title):
 
 def _clean_title(raw):
     return re.sub(r"[（(].*?[）)]", "", raw or "").strip()
+
+
+_BUSINESS_STATUS_DONE = ("已确认", "已通过", "已完成", "已发布", "已审核")
+_BUSINESS_STATUS_REJECT = ("已驳回", "已拒绝", "已退回", "已取消")
+_LIST_EDITABLE_STATUSES = ["待处理", "待确认", "待审批", "已保存", "草稿", "已退回", "已驳回", "已拒绝"]
+
+
+def _text(value, limit=260):
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _screen_group(screen):
+    kind = (screen or {}).get("type")
+    if kind == "login":
+        return "认证"
+    if kind == "dashboard":
+        return "总览"
+    if kind in ("menu", "role", "permission", "scope"):
+        return "系统管理"
+    if kind == "profile":
+        return "个人与设置"
+    return "业务办理"
+
+
+def _approval_status(status):
+    value = str(status or "")
+    if any(word in value for word in _BUSINESS_STATUS_DONE):
+        return "已通过"
+    if any(word in value for word in _BUSINESS_STATUS_REJECT):
+        return "已驳回"
+    return "待审批"
+
+
+def _point_rows(detail, screen_id, status_map=None):
+    title = detail.get("title") or ""
+    summary = _text(detail.get("summary") or "")
+    priority = detail.get("priority") or ""
+    base_code = detail.get("requirementNo") or detail.get("id") or "REQ-001"
+    today = datetime.date.today().isoformat()
+    points = detail.get("points") or []
+    source = points if points else [{"title": title, "detail": summary, "status": detail.get("designStatus") or "待确认"}]
+    rows = []
+    for index, point in enumerate(source):
+        status = point.get("status") or detail.get("designStatus") or "待确认"
+        if status_map:
+            status = status_map(status)
+        code = f"{base_code}-{index + 1:02d}" if len(source) > 1 else str(base_code)
+        rows.append({
+            "id": f"row-{screen_id}-{index + 1}",
+            "code": code,
+            "name": point.get("title") or title,
+            "detail": _text(point.get("detail") or summary),
+            "priority": priority,
+            "status": status,
+            "owner": "当前用户",
+            "updatedAt": today,
+        })
+    return rows
+
+
+def _drawer_config(detail, title, save_label="保存"):
+    points = detail.get("points") or []
+    point_rows = [
+        {
+            "title": point.get("title") or "",
+            "detail": _text(point.get("detail") or ""),
+            "status": point.get("status") or "待确认",
+        }
+        for point in points
+    ] or [{
+        "title": title,
+        "detail": _text(detail.get("summary") or ""),
+        "status": detail.get("designStatus") or "待确认",
+    }]
+    impacts = detail.get("designImpacts") or []
+    impact_text = "；".join(
+        f"{item.get('dimension') or ''}：{item.get('detail') or ''}（{item.get('status') or ''}）"
+        for item in impacts if item.get("detail")
+    )
+    flows = detail.get("designFlows") or []
+    flow_text = " → ".join(str(step) for step in flows if step) or str(detail.get("designFlow") or "")
+    texts = []
+    if detail.get("designLogic"):
+        texts.append({"title": "业务规则与口径", "body": _text(detail.get("designLogic"), 400)})
+    if flow_text:
+        texts.append({"title": "业务流程", "body": _text(flow_text, 400)})
+    if impact_text:
+        texts.append({"title": "影响与边界", "body": _text(impact_text, 400)})
+    records = []
+    for item in detail.get("history") or []:
+        if not isinstance(item, dict):
+            continue
+        records.append({
+            "time": _text(item.get("createdAt") or "", 40),
+            "actor": "系统",
+            "action": _text(item.get("kind") or "", 40),
+            "note": _text(item.get("content") or "", 140),
+        })
+    if not records:
+        records.append({
+            "time": datetime.date.today().isoformat(),
+            "actor": "当前用户",
+            "action": "生成原型",
+            "note": f"基于需求「{title}」生成页面与业务数据",
+        })
+    return {
+        "title": title,
+        "saveLabel": save_label,
+        "fields": [
+            {"key": "code", "label": "编号", "readonly": True},
+            {"key": "name", "label": "名称", "type": "input", "editable": True, "required": True},
+            {"key": "priority", "label": "优先级", "type": "select", "editable": True, "options": ["P0", "P1", "P2", "P3"]},
+            {"key": "owner", "label": "负责人", "type": "input", "editable": True},
+            {"key": "status", "label": "状态", "readonly": True},
+            {"key": "updatedAt", "label": "更新时间", "readonly": True},
+            {"key": "detail", "label": "说明", "type": "textarea", "editable": True, "span": 2},
+        ],
+        "tables": [{
+            "key": "points",
+            "title": "需求点 / 业务明细",
+            "columns": [
+                {"key": "title", "label": "需求点", "editable": True, "required": True},
+                {"key": "detail", "label": "说明", "editable": True},
+                {"key": "status", "label": "状态", "type": "readonly"},
+            ],
+            "rows": point_rows,
+            "editable": True,
+            "addable": True,
+        }],
+        "texts": texts,
+        "records": records,
+    }
+
+
+def build_page_config(screen, detail, version_label=""):
+    """Derive a business page model (filters / columns / rows / actions / drawer) from a requirement."""
+    screen_type = screen.get("type") or "generic"
+    title = detail.get("title") or screen.get("title") or ""
+    summary = _text(detail.get("summary") or "")
+    points = detail.get("points") or []
+    if screen_type == "dashboard":
+        done = sum(1 for point in points if any(word in str(point.get("status") or "") for word in _BUSINESS_STATUS_DONE))
+        rows = _point_rows(detail, screen.get("id") or "screen")
+        stats = [
+            {"label": "版本", "value": version_label or detail.get("versionLabel") or "—"},
+            {"label": "需求点", "value": str(len(points))},
+            {"label": "已确认", "value": str(done)},
+            {"label": "待确认", "value": str(max(0, len(points) - done))},
+            {"label": "优先级", "value": detail.get("priority") or "—"},
+        ]
+        return {
+            "kind": "dashboard",
+            "subtitle": summary or "查看关键指标与快捷入口",
+            "stats": stats,
+            "columns": [
+                {"key": "code", "label": "编号"},
+                {"key": "name", "label": "事项"},
+                {"key": "status", "label": "状态"},
+                {"key": "updatedAt", "label": "更新时间"},
+            ],
+            "rows": rows,
+        }
+    if screen_type == "form":
+        fields = [
+            {"key": "name", "label": "名称", "type": "input", "value": title, "required": True, "span": 2},
+            {"key": "summary", "label": "需求说明", "type": "textarea", "value": summary, "span": 2, "rows": 3},
+            {"key": "priority", "label": "优先级", "type": "select", "value": detail.get("priority") or "P1", "options": ["P0", "P1", "P2", "P3"]},
+            {"key": "owner", "label": "负责人", "type": "input", "value": "当前用户", "required": True},
+            {"key": "updatedAt", "label": "日期", "type": "date", "value": datetime.date.today().isoformat()},
+        ]
+        for index, point in enumerate(points[:6]):
+            fields.append({
+                "key": f"point_{index + 1}",
+                "label": point.get("title") or f"需求点 {index + 1}",
+                "type": "textarea",
+                "value": _text(point.get("detail") or "", 300),
+                "span": 2,
+                "rows": 2,
+            })
+        return {
+            "kind": "form",
+            "subtitle": summary or "填写并提交业务信息",
+            "form": {
+                "fields": fields,
+                "submitLabel": "提交",
+                "successTitle": "提交成功",
+                "successText": "信息已保存，可在列表中查看。",
+            },
+        }
+    if screen_type == "approval":
+        rows = _point_rows(detail, screen.get("id") or "screen", _approval_status)
+        statuses = ["待审批", "已通过", "已驳回"]
+        return {
+            "kind": "audit",
+            "subtitle": summary or "审核并处理当前业务事项",
+            "statusField": "status",
+            "statusTabs": [{"value": "all", "label": "全部"}] + [{"value": status, "label": status} for status in statuses],
+            "filters": [
+                {"key": "keyword", "label": "关键字", "type": "input", "placeholder": "请输入申请单号/事项/申请人"},
+                {"key": "status", "label": "状态", "type": "select", "options": statuses, "placeholder": "全部状态"},
+                {"key": "owner", "label": "申请人", "type": "picker", "options": ["当前用户"]},
+                {"key": "updatedAt", "label": "提交日期", "type": "date"},
+            ],
+            "columns": [
+                {"key": "code", "label": "申请单号"},
+                {"key": "name", "label": "申请事项"},
+                {"key": "owner", "label": "申请人"},
+                {"key": "priority", "label": "优先级"},
+                {"key": "status", "label": "状态"},
+                {"key": "updatedAt", "label": "提交时间"},
+            ],
+            "rows": rows,
+            "actions": [
+                {"key": "view", "label": "查看"},
+                {"key": "audit", "label": "审核", "allowedStatuses": ["待审批"]},
+            ],
+            "batchActions": [
+                {"key": "batch-approve", "label": "批量通过"},
+                {"key": "batch-reject", "label": "批量驳回"},
+            ],
+            "toolbar": [{"key": "export", "label": "导出"}],
+            "drawer": _drawer_config(detail, title),
+        }
+    rows = _point_rows(detail, screen.get("id") or "screen")
+    statuses = []
+    for row in rows:
+        if row["status"] and row["status"] not in statuses:
+            statuses.append(row["status"])
+    point_actions = []
+    for index, point in enumerate(points[:4]):
+        label = (point.get("title") or "").strip()
+        if label:
+            point_actions.append({
+                "key": f"point-{index + 1}",
+                "label": label,
+                "allowedStatuses": _LIST_EDITABLE_STATUSES,
+            })
+    toolbar = [{"key": "add", "label": "新增", "primary": True}, {"key": "export", "label": "导出"}]
+    if screen_type == "export":
+        toolbar = [{"key": "export", "label": "导出", "primary": True}, {"key": "refresh", "label": "刷新"}]
+    return {
+        "kind": "list",
+        "subtitle": summary or "查询与管理业务数据",
+        "statusField": "status",
+        "statusTabs": [{"value": "all", "label": "全部"}] + [{"value": status, "label": status} for status in statuses[:6]],
+        "filters": [
+            {"key": "keyword", "label": "关键字", "type": "input", "placeholder": "请输入编号/事项/说明"},
+            {"key": "status", "label": "状态", "type": "select", "options": statuses, "placeholder": "全部状态"},
+            {"key": "priority", "label": "优先级", "type": "select", "options": ["P0", "P1", "P2", "P3"], "placeholder": "全部优先级"},
+            {"key": "owner", "label": "负责人", "type": "picker", "options": ["当前用户"]},
+            {"key": "updatedAt", "label": "更新日期", "type": "date"},
+        ],
+        "columns": [
+            {"key": "code", "label": "编号"},
+            {"key": "name", "label": "事项 / 名称"},
+            {"key": "detail", "label": "说明"},
+            {"key": "priority", "label": "优先级"},
+            {"key": "status", "label": "状态"},
+            {"key": "owner", "label": "负责人"},
+            {"key": "updatedAt", "label": "更新时间"},
+        ],
+        "rows": rows,
+        "actions": [
+            {"key": "view", "label": "查看"},
+            *point_actions,
+            {"key": "edit", "label": "编辑", "allowedStatuses": _LIST_EDITABLE_STATUSES},
+            {"key": "submit", "label": "提交", "allowedStatuses": _LIST_EDITABLE_STATUSES},
+            {"key": "delete", "label": "删除", "danger": True, "allowedStatuses": _LIST_EDITABLE_STATUSES},
+        ],
+        "batchActions": [{"key": "batch-delete", "label": "批量删除", "danger": True}],
+        "toolbar": toolbar,
+        "drawer": _drawer_config(detail, title),
+    }
 
 
 def _build_screens(detail, allow_fallback=True, scope=None):
@@ -158,7 +431,17 @@ def generate_requirement_screens(detail, allow_fallback=False):
         detail, allow_fallback, {"requirementId": detail.get("id"), "requirementTitle": detail.get("title")}
     )
     point_ids = [point.get("id") for point in detail.get("points") or []]
-    return [{**screen, "requirementPointIds": point_ids} for screen in screens]
+    result = []
+    for screen in screens:
+        enriched = {
+            **screen,
+            "group": _screen_group(screen),
+            "requirementPointIds": point_ids,
+        }
+        if screen.get("type") not in ("login", "menu", "role", "permission", "profile", "scope"):
+            enriched["page"] = build_page_config(screen, detail, detail.get("versionLabel") or "")
+        result.append(enriched)
+    return result
 
 
 def _route_of(screen, index):
@@ -190,13 +473,24 @@ def _perm_of(screen):
 
 
 def _build_menus(app_screens):
-    menus = [{
-        "id": "menu-root", "parentId": None, "name": "系统管理", "path": "/system", "component": "Layout",
-        "perm": "system", "sort": 1, "visible": True, "enabled": True,
-    }]
-    for index, screen in enumerate(app_screens):
+    menus = []
+    group_ids = {}
+    order = 0
+    for screen in app_screens:
+        group = screen.get("group") or _screen_group(screen)
+        if group in group_ids:
+            continue
+        order += 1
+        group_id = f"menu-group-{order}"
+        group_ids[group] = group_id
         menus.append({
-            "id": f"menu-{screen['id']}", "parentId": "menu-root", "name": screen["title"],
+            "id": group_id, "parentId": None, "name": group, "path": f"/group/{order}", "component": "Layout",
+            "perm": "group", "sort": order, "visible": True, "enabled": True,
+        })
+    for index, screen in enumerate(app_screens):
+        group = screen.get("group") or _screen_group(screen)
+        menus.append({
+            "id": f"menu-{screen['id']}", "parentId": group_ids.get(group), "name": screen["title"],
             "path": _route_of(screen, index), "component": _component_of(screen), "perm": _perm_of(screen),
             "sort": index + 2, "visible": True, "enabled": True,
         })
@@ -248,10 +542,17 @@ def render_prototype_from_screens(screens, title, detail, design_context=None):
     context = design_context or None
     data = {
         "generatedAt": generated_at,
+        "meta": {
+            "title": title,
+            "projectName": (detail or {}).get("projectName") or "",
+            "versionLabel": (detail or {}).get("versionLabel") or "",
+        },
         "screens": [{
             "id": screen.get("id"), "title": screen.get("title"), "type": screen.get("type"),
-            "domain": screen.get("domain"), "requirementId": screen.get("requirementId") or "",
+            "domain": screen.get("domain"), "group": screen.get("group") or _screen_group(screen),
+            "requirementId": screen.get("requirementId") or "",
             "requirementTitle": screen.get("requirementTitle") or "",
+            "page": screen.get("page") or None,
         } for screen in screens],
         "menus": _build_menus(app_screens),
         "roles": _build_roles(),
@@ -283,7 +584,7 @@ def render_prototype_from_screens(screens, title, detail, design_context=None):
         html = html.replace(token, value)
     brand = (context or {}).get("brandColor")
     if brand and re.fullmatch(r"#[0-9a-fA-F]{3,8}", brand):
-        html = html.replace("#0b7285", brand)
+        html = html.replace("#0b7285", brand).replace("#409eff", brand)
     refined = refine_prototype_design(html, context)
     return {
         "html": refined["html"], "screens": [screen.get("title") for screen in screens],

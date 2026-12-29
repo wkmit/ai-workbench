@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import type { CodeDesignProfile, CodeIndexSummary, CodeRepository } from '../shared/types'
 import { describeDesignProfile } from './projectIntelligence'
@@ -22,7 +23,7 @@ const SOURCE_EXTENSIONS = new Set([
 const MAX_FILES = 600
 const MAX_FILE_SIZE = 420 * 1024
 
-function uniqueLimited(values: Iterable<string>, limit = 80): string[] {
+function uniqueLimited(values: Iterable<string>, limit: number | null = 80): string[] {
   const result: string[] = []
   const seen = new Set<string>()
   for (const value of values) {
@@ -30,7 +31,7 @@ function uniqueLimited(values: Iterable<string>, limit = 80): string[] {
     if (!clean || seen.has(clean)) continue
     seen.add(clean)
     result.push(clean)
-    if (result.length >= limit) break
+    if (limit !== null && result.length >= limit) break
   }
   return result
 }
@@ -120,56 +121,99 @@ async function runGit(args: string[], timeout = 300000): Promise<string> {
 export interface SyncedCodeRepository {
   path: string
   branch: string
+  commit: string
 }
 
-export async function syncCodeRepository(repository: CodeRepository, cachePath?: string): Promise<SyncedCodeRepository> {
+async function resolveRemoteDefaultBranch(source: string): Promise<string> {
+  try {
+    const output = await runGit(['ls-remote', '--symref', source, 'HEAD'], 30000)
+    for (const line of output.split(/\r?\n/)) {
+      if (line.startsWith('ref: ') && line.endsWith(' HEAD')) {
+        return line.slice('ref: '.length, -' HEAD'.length).replace(/^refs\/heads\//, '')
+      }
+    }
+  } catch {
+    // Fall through to the heads list.
+  }
+  try {
+    const output = await runGit(['ls-remote', '--heads', source], 30000)
+    const names = output.split(/\r?\n/).filter((line) => line.includes('\t')).map((line) => line.split('\t')[1].replace(/^refs\/heads\//, '').trim())
+    for (const candidate of ['main', 'master']) if (names.includes(candidate)) return candidate
+    if (names.length) return names.sort()[0]
+  } catch {
+    // Ignore and report a clear error below.
+  }
+  return ''
+}
+
+export async function syncCodeRepository(repository: CodeRepository, cachePath?: string, branch?: string): Promise<SyncedCodeRepository> {
+  const requested = String(branch ?? repository.branch ?? '').trim()
+  let source = ''
+  let effective = requested
   if (repository.sourceType !== 'remote') {
     const root = path.resolve(repository.path)
     const stat = await fs.stat(root)
     if (!stat.isDirectory()) throw new Error('代码库路径不是目录')
-    const requested = repository.branch.trim()
     let current = ''
+    let currentCommit = ''
     try {
       current = (await runGit(['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD'], 15000)).trim()
       if (current === 'HEAD') current = ''
+      currentCommit = (await runGit(['-C', root, 'rev-parse', 'HEAD'], 15000)).trim()
     } catch {
       // A local directory that is not a Git checkout still works as a plain folder.
     }
-    if (current && requested && requested !== current && cachePath) {
-      const target = path.resolve(cachePath)
-      await fs.rm(target, { recursive: true, force: true })
-      await fs.mkdir(path.dirname(target), { recursive: true })
-      try {
-        await runGit(['clone', '--depth', '1', '--single-branch', '--branch', requested, root, target], 180000)
-      } catch (error) {
-        await fs.rm(target, { recursive: true, force: true })
-        throw new Error(`本地代码库分支读取失败：${error instanceof Error ? error.message : '未知错误'}`)
-      }
-      return { path: target, branch: requested }
-    }
-    return { path: root, branch: current || requested }
+    if (!current) return { path: root, branch: requested, commit: '' }
+    if (!requested || requested === current) return { path: root, branch: current, commit: currentCommit }
+    source = pathToFileURL(root).toString()
+  } else {
+    source = repository.remoteUrl.trim()
+    if (!source) throw new Error('在线代码库地址不能为空')
+    effective = requested || await resolveRemoteDefaultBranch(source)
   }
-  const target = path.resolve(repository.path)
-  await fs.rm(target, { recursive: true, force: true })
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  const args = ['clone', '--depth', '1', '--single-branch']
-  if (repository.branch.trim()) args.push('--branch', repository.branch.trim())
-  args.push(repository.remoteUrl, target)
+  if (!effective) throw new Error('无法确定代码库分支，请选择分支')
+  const cacheRoot = path.resolve(cachePath || repository.path)
+  const mirror = path.join(cacheRoot, 'mirror.git')
+  await fs.mkdir(cacheRoot, { recursive: true })
+  let mirrorReady = false
   try {
-    await runGit(args)
-  } catch (error) {
-    await fs.rm(target, { recursive: true, force: true })
-    throw new Error(`在线代码库拉取失败：${error instanceof Error ? error.message : '未知错误'}`)
+    await fs.access(path.join(mirror, 'HEAD'))
+    mirrorReady = true
+  } catch {
+    mirrorReady = false
   }
-  let branch = repository.branch.trim()
-  if (!branch) {
+  if (!mirrorReady) {
+    await fs.rm(mirror, { recursive: true, force: true })
+    await fs.mkdir(mirror, { recursive: true })
+    await runGit(['init', '--bare', mirror], 30000)
+  }
+  const fetchRef = `+refs/heads/${effective}:refs/heads/${effective}`
+  try {
+    await runGit(['--git-dir', mirror, 'fetch', '--depth', '1', source, fetchRef], 180000)
+  } catch {
+    await runGit(['--git-dir', mirror, 'fetch', source, fetchRef], 180000)
+  }
+  const commit = (await runGit(['--git-dir', mirror, 'rev-parse', `refs/heads/${effective}`], 15000)).trim()
+  const worktrees = path.join(cacheRoot, 'worktrees')
+  const worktree = path.join(worktrees, commit)
+  let worktreeReady = false
+  try {
+    await fs.access(path.join(worktree, '.git'))
+    worktreeReady = true
+  } catch {
+    worktreeReady = false
+  }
+  if (!worktreeReady) {
+    await fs.rm(worktree, { recursive: true, force: true })
+    await fs.mkdir(worktrees, { recursive: true })
     try {
-      branch = (await runGit(['-C', target, 'rev-parse', '--abbrev-ref', 'HEAD'], 15000)).trim()
+      await runGit(['--git-dir', mirror, 'worktree', 'prune'], 15000)
     } catch {
-      branch = ''
+      // Ignore stale worktree metadata cleanup failures.
     }
+    await runGit(['--git-dir', mirror, 'worktree', 'add', '--detach', worktree, commit], 180000)
   }
-  return { path: target, branch }
+  return { path: worktree, branch: effective, commit }
 }
 
 export async function listRepositoryBranches(sourceType: 'local' | 'remote', sourceValue: string): Promise<string[]> {
@@ -178,24 +222,38 @@ export async function listRepositoryBranches(sourceType: 'local' | 'remote', sou
   let output = ''
   try {
     if (sourceType === 'remote') {
-      output = await runGit(['ls-remote', '--heads', source], 60000)
+      output = await runGit(['ls-remote', '--heads', source], 120000)
     } else {
-      output = await runGit(['-C', path.resolve(source), 'for-each-ref', '--format=%(refname:short)', 'refs/heads'], 30000)
+      output = await runGit(
+        ['-C', path.resolve(source), 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'],
+        30000
+      )
     }
   } catch (error) {
     if (sourceType === 'local') return []
     throw new Error(`读取分支失败：${error instanceof Error ? error.message : '未知错误'}`)
   }
-  const branches = output
-    .split(/\r?\n/)
-    .map((line) => sourceType === 'remote' ? line.split('\t')[1] || '' : line.trim())
-    .map((line) => line.replace(/^refs\/heads\//, '').trim())
-    .filter(Boolean)
-    .sort((left, right) => {
-      const rank = (value: string): number => value === 'master' ? 0 : value === 'main' ? 1 : 2
-      return rank(left) - rank(right) || left.localeCompare(right)
-    })
-  return uniqueLimited(branches, 100)
+  const branches: string[] = []
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let value = ''
+    if (sourceType === 'remote') {
+      value = (line.split('\t')[1] || '').replace(/^refs\/heads\//, '').trim()
+    } else if (line.startsWith('refs/heads/')) {
+      value = line.slice('refs/heads/'.length)
+    } else if (line.startsWith('refs/remotes/')) {
+      const rest = line.slice('refs/remotes/'.length)
+      value = rest.includes('/') ? rest.slice(rest.indexOf('/') + 1) : ''
+      if (value === 'HEAD') value = ''
+    }
+    if (value) branches.push(value)
+  }
+  branches.sort((left, right) => {
+    const rank = (value: string): number => value === 'master' ? 0 : value === 'main' ? 1 : 2
+    return rank(left) - rank(right) || left.localeCompare(right)
+  })
+  return uniqueLimited(branches, null)
 }
 
 export interface RepositoryMemoryPart {

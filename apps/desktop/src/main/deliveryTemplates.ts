@@ -13,10 +13,76 @@ import type {
 import { extractMarkdownHeadings } from '../shared/markdownOutline'
 import type { WorkspaceDatabase } from './db'
 
+export const DEFAULT_DELIVERY_TEMPLATE_ID = 'builtin:delivery-template'
+
 interface RawTemplateStructure {
   sections: DeliveryTemplateSection[]
   tableHeaders: string[][]
   terminology: string[]
+}
+
+/**
+ * The single system-initialized BRP/PRD template (structure and format only).
+ * Mirrors `python_backend/delivery_default_template.py`; keep both in sync.
+ */
+export function buildDefaultDeliveryTemplate(): DeliveryTemplate {
+  const now = '2026-12-29T00:00:00.000Z'
+  return {
+    id: DEFAULT_DELIVERY_TEMPLATE_ID,
+    projectId: '',
+    kind: 'prd',
+    name: '系统初始化模板',
+    version: 1,
+    status: 'active',
+    sourceFileName: '系统初始化模板',
+    sourceFormat: 'builtin',
+    sections: [
+      { title: '适用范围', normalized: '适用范围', level: 2, required: true },
+      { title: '业务背景', normalized: '业务背景', level: 2, required: true },
+      { title: '限制条件', normalized: '限制条件', level: 2, required: true },
+      { title: '需求实现', normalized: '需求实现', level: 2, required: true }
+    ],
+    tableHeaders: [
+      ['功能点', '优先级', '说明'],
+      ['查询条件', '控件', '匹配方式', '说明'],
+      ['列表字段', '说明'],
+      ['操作按钮', '位置', '可用条件 / 说明'],
+      ['配置项', '取值', '说明'],
+      ['字段', '口径'],
+      ['校验项', '规则', '不通过时'],
+      ['状态', '可执行操作', '流转'],
+      ['规则', '说明'],
+      ['指标', '口径'],
+      ['接口', '说明']
+    ],
+    terminology: [],
+    styleRefPath: '',
+    createdAt: now,
+    updatedAt: now,
+    optimization: null,
+    outline: [
+      { level: 3, title: '1. 整体流程图', required: true, label: '整体流程图' },
+      { level: 4, title: '1.1 功能说明', required: true },
+      { level: 4, title: '1.2 业务流程图', required: true },
+      { level: 4, title: '1.3 各类型流程说明', required: true },
+      { level: 3, title: '2. 功能性需求', required: true, label: '功能性需求' },
+      { level: 4, title: '2.1 <功能模块>', required: true },
+      { level: 5, title: '2.1.1 功能流程图', required: true, label: '功能流程图' },
+      { level: 5, title: '2.1.2 功能需求描述', required: true, label: '功能需求描述' },
+      { level: 5, title: '2.1.3 优先级', required: true, label: '优先级' },
+      { level: 5, title: '2.1.4 功能属性说明', required: true, label: '功能属性说明' },
+      { level: 3, title: '3. 非功能性需求（可选）', required: false },
+      { level: 4, title: '3.1 可靠性', required: false },
+      { level: 4, title: '3.2 性能要求', required: false },
+      { level: 4, title: '3.3 易用性', required: false },
+      { level: 3, title: '4. 安全需求（可选）', required: false },
+      { level: 3, title: '5. 标准规范需求（可选）', required: false },
+      { level: 3, title: '6. 接口需求', required: true, label: '接口需求' },
+      { level: 4, title: '6.1 硬件接口', required: true },
+      { level: 4, title: '6.2 软件接口', required: true },
+      { level: 3, title: '7. 其他要求（可选）', required: false }
+    ]
+  }
 }
 
 function decodeEntities(value: string): string {
@@ -140,20 +206,26 @@ function saveTemplates(db: WorkspaceDatabase, projectId: string, templates: Deli
 }
 
 export function listDeliveryTemplates(db: WorkspaceDatabase, projectId: string): DeliveryTemplate[] {
+  let templates: DeliveryTemplate[] = []
   try {
     const raw = db.getSetting(libraryKey(projectId))
     const parsed = raw ? JSON.parse(raw) : []
-    if (!Array.isArray(parsed)) return []
-    return (parsed as DeliveryTemplate[]).map((template) => ({
-      ...template,
-      sections: (template.sections || []).map((section) => ({
-        ...section,
-        required: section.required === undefined ? !isOptionalTemplateHeading(section.title) : section.required
+    if (Array.isArray(parsed)) {
+      templates = (parsed as DeliveryTemplate[]).map((template) => ({
+        ...template,
+        sections: (template.sections || []).map((section) => ({
+          ...section,
+          required: section.required === undefined ? !isOptionalTemplateHeading(section.title) : section.required
+        }))
       }))
-    }))
+    }
   } catch {
-    return []
+    templates = []
   }
+  const hasDefault = templates.some((template) => template.id === DEFAULT_DELIVERY_TEMPLATE_ID)
+  const hasActivePrd = templates.some((template) => template.kind === 'prd' && template.status === 'active')
+  if (!hasDefault && !hasActivePrd) templates.push(buildDefaultDeliveryTemplate())
+  return templates
 }
 
 export function listDeliveryTemplateLibrary(db: WorkspaceDatabase, projectId: string): DeliveryTemplateLibrary {

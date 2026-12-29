@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 try:  # package import (python -m unittest apps.desktop.python_backend.test_delivery_spec)
+    from .delivery_default_template import build_default_delivery_template
     from .delivery_spec import (
         build_brp_messages,
         build_generation_context,
@@ -51,6 +52,7 @@ try:  # package import (python -m unittest apps.desktop.python_backend.test_deli
         validate_source_references,
     )
 except ImportError:  # top-level import when cwd is python_backend
+    from delivery_default_template import build_default_delivery_template
     from delivery_spec import (
         build_brp_messages,
         build_generation_context,
@@ -481,7 +483,9 @@ class ValidationAndContextTests(unittest.TestCase):
         self.assertTrue(brp_draft.startswith("# 交付中心试点项目 · 版本 v0.1 BRP\n\n> 版本：主业务单元 / v0.1 · 本地结构化草稿（未调用模型）"))
         self.assertIn("[TODO:", brp_draft)
         self.assertIn("[来源: REQ:r1]", brp_draft)
-        self.assertIn("## 9. 验收口径", brp_draft)
+        self.assertIn("## 一、适用范围", brp_draft)
+        self.assertIn("## 四、需求实现", brp_draft)
+        self.assertIn("### 2. 功能性需求", brp_draft)
         self.assertEqual(preflight_brp_draft(context, brp_draft), [])
         self.fx.save_brp(brp_draft)
         reqs = requirements_for_version(self.conn, PROJECT_ID, self.fx.version())
@@ -494,7 +498,7 @@ class ValidationAndContextTests(unittest.TestCase):
         draft = build_local_prd_draft(self.conn, context)
         self.assertEqual(draft["title"], "版本 v0.1 PRD")
         self.assertEqual(draft["version"], "v1.0")
-        self.assertEqual(len(draft["sections"]), 11)
+        self.assertEqual([section["title"] for section in draft["sections"]], ["一、适用范围", "二、业务背景", "三、限制条件", "四、需求实现"])
         self.assertEqual(preflight_prd_draft(context, draft), [])
         self.fx.save_prd(draft)
         issues = validate_prd(self.conn, PROJECT_ID, self.fx.version(), reqs)
@@ -582,23 +586,27 @@ class ValidationAndContextTests(unittest.TestCase):
         issues = validate_brp(self.conn, PROJECT_ID, version, reqs)
         ids = [item["id"] for item in issues]
         self.assertIn("brp-too-short", ids)
-        self.assertIn("brp-missing-capabilities", ids)
-        self.assertIn("brp-missing-acceptance", ids)
+        self.assertIn("brp-missing-scope", ids)
+        self.assertIn("brp-missing-constraints", ids)
+        self.assertIn("brp-missing-implementation", ids)
         self.assertIn("brp-req-r1", ids)
         self.assertIn("brp-no-sources", ids)
         self.assertIn("brp-point-pt1", ids)
         # optional section wording is accepted by the default required-section regexes
         valid = [
-            "# v0.1 变更 BRP", "", "## 本次变更需求与影响", "",
-            "本版本调整批记录检索与受控导出。批记录检索：按批号查看。受控导出：导出前审批并带水印。来源：[来源: REQ:r1]", "",
-            "## 业务规则与例外", "", "只读检索，导出必须审批；不涉及角色权限、场景与数据接口变更。", "",
-            "## 验收口径", "", "命中记录可查看；受控导出经审批后成功并保留审计。", "",
+            "# v0.1 变更 BRP", "", "## 一、适用范围", "",
+            "本版本适用于批记录检索与受控导出。", "",
+            "## 二、业务背景", "", "审核前需要快速定位批记录并完成受控导出。来源：[来源: REQ:r1]", "",
+            "## 三、限制条件", "", "只读检索，导出必须审批；不涉及角色权限、场景与数据接口变更。", "",
+            "## 四、需求实现", "",
+            "### 2. 功能性需求", "",
+            "批记录检索与受控导出：批记录检索按批号查询；受控导出必须审批，结果带水印并留痕；命中记录可查看，受控导出经审批后成功并保留审计。", "",
         ]
         valid_md = "\n".join(valid)
         self.assertGreaterEqual(len("".join(valid_md.split())), 80)
-        self.fx.save_brp("# 占位\n\n## 业务规则与例外\n\n## 验收口径\n\n" + "内容" * 60 + "\n[来源: REQ:REQ-001]\n## 需求范围\n\n批记录检索。受控导出。")
+        self.fx.save_brp(valid_md)
         issues = validate_brp(self.conn, PROJECT_ID, version, reqs)
-        self.assertNotIn("brp-missing-capabilities", [item["id"] for item in issues])
+        self.assertFalse([item for item in issues if item["id"].startswith("brp-missing-")])
         # market analysis is a hard block
         self.fx.save_brp(valid_md + "\n市场规模预计 10 亿，TAM 很大。\n")
         issues = validate_brp(self.conn, PROJECT_ID, version, reqs)
@@ -612,11 +620,12 @@ class ValidationAndContextTests(unittest.TestCase):
         template = {
             "id": "tpl", "name": "项目格式", "version": 3, "kind": "brp", "status": "active",
             "sections": [
-                {"title": "1. 业务能力与需求", "normalized": normalize_template_heading("1. 业务能力与需求"), "level": 2, "required": True},
-                {"title": "2. 业务规则与例外", "normalized": normalize_template_heading("2. 业务规则与例外"), "level": 2, "required": True},
-                {"title": "3. 验收口径", "normalized": normalize_template_heading("3. 验收口径"), "level": 2, "required": True},
-                {"title": "4. 可选附录", "normalized": normalize_template_heading("4. 可选附录"), "level": 2, "required": False},
+                {"title": "一、适用范围", "normalized": normalize_template_heading("一、适用范围"), "level": 2, "required": True},
+                {"title": "二、业务背景", "normalized": normalize_template_heading("二、业务背景"), "level": 2, "required": True},
+                {"title": "三、限制条件", "normalized": normalize_template_heading("三、限制条件"), "level": 2, "required": True},
+                {"title": "四、需求实现", "normalized": normalize_template_heading("四、需求实现"), "level": 2, "required": True},
                 {"title": "5. 截图", "normalized": normalize_template_heading("5. 截图"), "level": 2, "required": True},
+                {"title": "6. 可选附录", "normalized": normalize_template_heading("6. 可选附录"), "level": 2, "required": False},
             ],
         }
         issues = validate_brp(self.conn, PROJECT_ID, version, reqs, template=template)
@@ -624,6 +633,29 @@ class ValidationAndContextTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in template_issues], ["brp-template-0"])
         self.assertIn("不符合项目模板「项目格式 v3」：缺少章节「5. 截图」", template_issues[0]["message"])
         self.assertFalse([item for item in issues if item["id"].startswith("brp-missing-")])
+
+    def test_initialized_template_validation_warns_on_missing_substructure(self):
+        version = self.fx.version()
+        context = build_generation_context(self.conn, PROJECT_ID, VERSION_ID)
+        self.fx.save_brp(build_local_brp_draft(context))
+        template = get_effective_brp_template(self.conn, PROJECT_ID)
+        self.assertIsNotNone(template)
+        reqs = requirements_for_version(self.conn, PROJECT_ID, version)
+        issues = validate_brp(self.conn, PROJECT_ID, version, reqs, template=template)
+        self.assertFalse([item for item in issues if item["id"].startswith("brp-template")])
+
+        minimal = "\n".join([
+            "# BRP", "", "## 一、适用范围", "", "适用范围说明。", "",
+            "## 二、业务背景", "", "背景说明。" * 20, "",
+            "## 三、限制条件", "", "限制条件说明。", "",
+            "## 四、需求实现", "", "需求实现说明。批记录检索与受控导出；批记录检索；受控导出。[来源: REQ:r1]",
+        ])
+        self.fx.save_brp(minimal)
+        issues = validate_brp(self.conn, PROJECT_ID, version, reqs, template=template)
+        format_issues = [item for item in issues if item["id"].startswith("brp-template-format-")]
+        self.assertTrue(format_issues)
+        self.assertTrue(all(item["severity"] == "warn" for item in format_issues))
+        self.assertEqual([], [item["id"] for item in issues if item["id"].startswith("brp-template-0") or item["id"].startswith("brp-template-1") or item["id"].startswith("brp-template-2") or item["id"].startswith("brp-template-3")])
 
     def test_overview_and_confirmation_lifecycle(self):
         version = self.fx.version()
@@ -684,7 +716,7 @@ class ValidationAndContextTests(unittest.TestCase):
             self.assertFalse(artifacts[kind]["stale"], kind)
             self.assertEqual(artifacts[kind]["confirmedAt"], "")
             self.assertEqual(artifacts[kind]["review"]["status"], "not_run")
-        self.assertEqual(artifacts["prd"]["summary"], "文档 v1.0 · 11 个章节 · 1 张截图")
+        self.assertEqual(artifacts["prd"]["summary"], "文档 v1.0 · 4 个章节 · 1 张截图")
         self.assertEqual(artifacts["prototype"]["summary"], "版本级整体原型 · 1 个页面")
         sources = {source["key"]: source for source in overview["sources"]}
         self.assertTrue(sources["brp"]["detail"].startswith("版本 v0.1 BRP · 更新于 "))
@@ -717,7 +749,7 @@ class ValidationAndContextTests(unittest.TestCase):
         evidence = get_delivery_confirmation_evidence(self.conn, PROJECT_ID, VERSION_ID, "brp")
         self.assertIsNotNone(evidence)
         self.assertEqual(evidence["digest"], delivery_artifact_digest(self.conn, PROJECT_ID, VERSION_ID, "brp"))
-        self.assertEqual(evidence["acceptedDeterministicWarnings"], [{"id": "brp-todo", "message": "保留了 3 处待确认信息，确认基线前需人工补齐或明确接受。"}])
+        self.assertEqual(evidence["acceptedDeterministicWarnings"], [{"id": "brp-todo", "message": "保留了 2 处待确认信息，确认基线前需人工补齐或明确接受。"}])
         self.assertEqual(evidence["acceptedReviewWarnings"], [])
         self.assertEqual(evidence["localUserLabel"], "")
         self.assertEqual(evidence["reviewModel"], "")
@@ -844,6 +876,27 @@ class MessagesAndParserTests(unittest.TestCase):
         self.assertIn("（BRP 未单独上传模板，沿用 PRD 格式并排除截图章节）", brp_inherited)
         self.assertNotIn("5. 界面截图", brp_inherited)
         self.assertIn("4. 验收标准\n", brp_inherited)
+
+    def test_initialized_template_guides_brp_and_prd_messages(self):
+        template = build_default_delivery_template()
+        self.assertEqual(template["id"], "builtin:delivery-template")
+        self.assertEqual(template["sourceFormat"], "builtin")
+        self.assertEqual([section["title"] for section in template["sections"]], ["适用范围", "业务背景", "限制条件", "需求实现"])
+        self.assertTrue(all(section["required"] for section in template["sections"]))
+        self.assertIn(["查询条件", "控件", "匹配方式", "说明"], template["tableHeaders"])
+
+        brp_system = build_brp_messages(self.context, template)[0]["content"]
+        self.assertIn("【本项目专用格式，优先于上文默认章节建议】项目启用格式「系统初始化模板 v1」", brp_system)
+        self.assertIn("保持纯文字", brp_system)
+        self.assertIn("模板正文子结构", brp_system)
+        self.assertIn("- 2.1.2 功能需求描述", brp_system)
+        self.assertIn("模板表格列参考", brp_system)
+        self.assertIn("查询条件 | 控件 | 匹配方式 | 说明", brp_system)
+
+        prd_system = build_prd_messages(self.context, template)[0]["content"]
+        self.assertIn("正文按下方模板子结构组织", prd_system)
+        self.assertIn("3. 非功能性需求（可选）", prd_system)
+        self.assertIn("接口需求", prd_system)
 
     def test_parse_model_prd(self):
         fenced = '```json\n{"title":"PRD","version":"v1.0","sections":[{"title":"目标","body":"a"},{"title":"流程","body":"b"},{"title":"验收","body":"c"}]}\n```'

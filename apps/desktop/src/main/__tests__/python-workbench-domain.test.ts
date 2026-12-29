@@ -574,9 +574,10 @@ describe('Python-owned remaining workbench domain tools', () => {
       expect(brp.type).toBe('BRP')
       expect(brp.versionId).toBe(version.id)
       expect(brp.folderId).toBe(versionFolder!.id)
-      expect(brp.content).toContain('三、现有功能与原逻辑（As-Is）')
+      expect(brp.content).toContain('## 二、业务背景')
+      expect(brp.content).toContain('现有功能与原逻辑（As-Is）')
       expect(brp.content).toContain('审批前端')
-      expect(brp.content).toContain('四、需求范围（To-Be）')
+      expect(brp.content).toContain('## 四、需求实现')
 
       const updatedBrp = await tool<{ id: string; title: string; content: string }>(
         db, 'workbench_save_brp', { versionId: version.id, title: '人工 BRP', content: '# 人工 BRP\n\n手工正文' }
@@ -613,9 +614,8 @@ describe('Python-owned remaining workbench domain tools', () => {
         db, 'workbench_generate_prd', { versionId: version.id }
       )
       expect(prd.title).toBe(`版本 ${version.label} PRD`)
-      expect(prd.sections.length).toBe(5)
-      expect(prd.sections[2].body).toContain('版本 ' + version.label + ' 原型')
-      expect(prd.sections[2].body).toContain('已有功能与原逻辑对照')
+      expect(prd.sections.map((section) => section.title)).toEqual(['一、适用范围', '二、业务背景', '三、限制条件', '四、需求实现'])
+      expect(prd.sections[3].body).toContain('2. 功能性需求')
       expect(prd.sections[3].body).toContain('审批导出')
       expect(db.listDocuments(project.id).some((doc) => doc.type === 'PRD' && doc.versionId === version.id)).toBe(true)
       expect(db.listPrdRevisions(project.id, version.id).length).toBeGreaterThanOrEqual(1)

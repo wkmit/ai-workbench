@@ -59,6 +59,8 @@ import type {
   VaultAudit,
   VaultAuditPage,
   VaultFillStatus,
+  VaultOpenResult,
+  VaultEntryType,
   VersionSummary,
   VersionSplitCandidate,
   VersionSplitRecord,
@@ -111,6 +113,7 @@ const api = {
     remove: (projectId: string): Promise<{ project: ProjectSummary | null; projects: ProjectSummary[] }> =>
       ipcRenderer.invoke('projects:delete', projectId),
     versions: (projectId: string): Promise<VersionSummary[]> => ipcRenderer.invoke('projects:versions', projectId),
+    businessUnits: (projectId: string): Promise<BusinessUnit[]> => ipcRenderer.invoke('projects:businessUnits', projectId),
     createUnit: (input: { name: string; description: string; owner: string; status: string }): Promise<BusinessUnit> =>
       ipcRenderer.invoke('projects:createUnit', input),
     updateUnit: (unitId: string, input: { name?: string; description?: string; owner?: string; status?: string }): Promise<BusinessUnit> =>
@@ -368,13 +371,14 @@ const api = {
   },
   vault: {
     list: (): Promise<VaultEntry[]> => ipcRenderer.invoke('vault:list'),
-    create: (input: { environmentId: string; site: string; url: string; username: string; password: string; note: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }): Promise<VaultEntry> =>
+    create: (input: { environmentId: string; type?: VaultEntryType; site: string; url: string; username: string; password: string; note: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }): Promise<VaultEntry> =>
       ipcRenderer.invoke('vault:create', input),
-    update: (id: string, input: { environmentId?: string; site?: string; url?: string; username?: string; password?: string; note?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }): Promise<VaultEntry> =>
+    update: (id: string, input: { environmentId?: string; type?: VaultEntryType; site?: string; url?: string; username?: string; password?: string; note?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }): Promise<VaultEntry> =>
       ipcRenderer.invoke('vault:update', id, input),
     remove: (id: string): Promise<boolean> => ipcRenderer.invoke('vault:delete', id),
     reveal: (id: string): Promise<string> => ipcRenderer.invoke('vault:reveal', id),
     copyPassword: (id: string): Promise<boolean> => ipcRenderer.invoke('vault:copyPassword', id),
+    openUrl: (id: string): Promise<VaultOpenResult> => ipcRenderer.invoke('vault:openUrl', id),
     audit: (input?: { page?: number; pageSize?: number }): Promise<VaultAuditPage> => ipcRenderer.invoke('vault:audit', input),
     exportVault: (): Promise<{ canceled: boolean; path?: string }> => ipcRenderer.invoke('vault:export'),
     importVault: (): Promise<{ canceled: boolean; environments?: number; entries?: number }> => ipcRenderer.invoke('vault:import')

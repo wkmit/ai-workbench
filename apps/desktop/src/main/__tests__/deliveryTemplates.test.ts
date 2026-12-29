@@ -69,7 +69,7 @@ describe('project delivery template configuration', () => {
       expect(template.version).toBe(1)
       expect(template.sections).toHaveLength(4)
       expect(fs.existsSync(path.resolve(root, template.styleRefPath))).toBe(true)
-      expect(getActiveDeliveryTemplate(db, projectId, 'prd')).toBeNull()
+      expect(getActiveDeliveryTemplate(db, projectId, 'prd')?.id).toBe('builtin:delivery-template')
 
       activateDeliveryTemplate(db, projectId, template.id)
       expect(getActiveDeliveryTemplate(db, projectId, 'prd')?.id).toBe(template.id)

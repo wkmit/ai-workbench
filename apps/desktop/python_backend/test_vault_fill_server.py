@@ -8,7 +8,7 @@ import pathlib
 import sqlite3
 import tempfile
 import unittest
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from vault_fill_server import VaultFillServer
 
@@ -67,6 +67,7 @@ class VaultFillServerTests(unittest.TestCase):
                 );
                 CREATE TABLE vault_entries (
                   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, environment_id TEXT NOT NULL,
+                  type TEXT NOT NULL DEFAULT 'website',
                   site TEXT NOT NULL, url TEXT NOT NULL, username TEXT NOT NULL,
                   password_encrypted TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
                   strength TEXT NOT NULL, password_updated_at TEXT NOT NULL DEFAULT '',
@@ -111,6 +112,7 @@ class VaultFillServerTests(unittest.TestCase):
         allow_auto_fill=1,
         allowed_domains=None,
         allowed_domains_json=None,
+        type="website",
     ):
         if allowed_domains_json is None:
             allowed_domains_json = json.dumps(
@@ -118,13 +120,14 @@ class VaultFillServerTests(unittest.TestCase):
                 ensure_ascii=False,
             )
         self._execute(
-            "INSERT INTO vault_entries (id, project_id, environment_id, site, url, username, "
+            "INSERT INTO vault_entries (id, project_id, environment_id, type, site, url, username, "
             "password_encrypted, strength, allow_auto_fill, allowed_domains_json, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 entry_id,
                 project_id,
                 environment_id,
+                type,
                 site if site is not None else f"站点-{entry_id}",
                 url,
                 username if username is not None else f"user-{entry_id}",
@@ -175,6 +178,9 @@ class VaultFillServerTests(unittest.TestCase):
         status, headers, raw = self.request(method, path, auth=auth)
         body = json.loads(raw.decode("utf-8")) if raw else None
         return status, headers, body
+
+    def intent_path(self, target):
+        return "/v1/fill-intent?" + urlencode({"url": target})
 
     def assert_json_headers(self, headers):
         self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
@@ -742,6 +748,63 @@ class VaultFillServerTests(unittest.TestCase):
         status, _, body = self.json_request("GET", "/v1/status")
         self.assertEqual((status, body), (200, {"ok": True, "version": 1}))
         self.assertEqual(self.server.stop(), self.stopped_status())
+
+    def test_entry_type_filter_and_single_use_fill_intent(self):
+        self.add_entry(
+            "alice", site="后台", username="alice", url="https://example.com/login",
+            encrypted="enc-alice", allowed_domains=["example.com"],
+        )
+        self.add_entry(
+            "bob", site="后台", username="bob", url="https://example.com/login",
+            encrypted="enc-bob", allowed_domains=["example.com"],
+        )
+        self.add_entry(
+            "disabled", allow_auto_fill=0, encrypted="enc-disabled", allowed_domains=["example.com"],
+        )
+        self.add_entry(
+            "mysql-entry", site="数据库", username="root", url="mysql://db.example.com:3306/app",
+            encrypted="enc-db", allowed_domains=["example.com"], type="mysql",
+        )
+        self.server.start()
+
+        # 非网站类型不会出现在网页凭据列表中。
+        status, _, body = self.json_request("GET", self.credentials_path("https://example.com/login"))
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in body["credentials"]], ["alice", "bob"])
+
+        # 只有网站类型且开启自动填充权限的条目可以准备一次性填充请求。
+        with self.assertRaisesRegex(ValueError, "仅网站类型凭据支持打开网址"):
+            self.server.prepare_intent("mysql-entry", "https://example.com/login")
+        with self.assertRaisesRegex(ValueError, "未开启自动填充权限"):
+            self.server.prepare_intent("disabled", "https://example.com/login")
+        with self.assertRaisesRegex(ValueError, "自动填充域名"):
+            self.server.prepare_intent("alice", "https://other.test/login")
+
+        intent = self.server.prepare_intent("bob", "https://example.com/login")
+        self.assertRegex(intent["token"], r"^[A-Za-z0-9_-]{16,}$")
+
+        # 其他域名的页面不会消耗该请求。
+        status, _, body = self.json_request("GET", self.intent_path("https://other.example.net/login"))
+        self.assertEqual((status, body), (200, {"credential": None}))
+
+        # 指定用户 bob 的凭据返回一次。
+        status, _, body = self.json_request("GET", self.intent_path("https://www.example.com/login"))
+        self.assertEqual(status, 200)
+        credential = body["credential"]
+        self.assertEqual(
+            credential,
+            {
+                "id": "bob", "site": "后台", "url": "https://example.com/login", "username": "bob",
+                "password": "plain:enc-bob", "environment": "生产环境", "strength": "强",
+            },
+        )
+        status, _, body = self.json_request("GET", self.intent_path("https://example.com/login"))
+        self.assertEqual((status, body), (200, {"credential": None}))
+        audits = [item for item in self.read_audits() if item["action"] == "自动填充请求（打开网址）"]
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["entry_id"], "bob")
+        self.assertEqual(audits[0]["detail"], "example.com · 后台")
+        self.assertIn("enc-bob", self.decrypt_calls)
 
 
 if __name__ == "__main__":

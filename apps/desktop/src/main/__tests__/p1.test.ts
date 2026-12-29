@@ -188,6 +188,7 @@ describe('P1 workbench features', () => {
         note: '',
         strength: '强'
       })
+      expect(entry.type).toBe('website')
       expect(entry.passwordUpdatedAt).toBeTruthy()
       expect(entry.allowReveal).toBe(true)
       expect(entry.allowCopy).toBe(true)
@@ -259,6 +260,7 @@ describe('P1 workbench features', () => {
       const environment = db.listEnvironments(project.id)[0]
       const entry = db.createVaultEntry(project.id, {
         environmentId: environment.id,
+        type: 'mysql',
         site: '导出站点',
         url: 'https://example.com',
         username: 'tester',
@@ -273,6 +275,7 @@ describe('P1 workbench features', () => {
       expect(imported.entries).toBe(1)
       expect(db.listVaultEntries(project.id).some((entry) => entry.site === '导出站点')).toBe(true)
       expect(db.listVaultEntries(project.id).find((item) => item.site === entry.site)?.allowAutoFill).toBe(true)
+      expect(db.listVaultEntries(project.id).find((item) => item.site === entry.site)?.type).toBe('mysql')
       expect(db.listVaultAudit(project.id).some((item) => item.action === '导入条目')).toBe(true)
       expect(() => db.importVault('{bad')).toThrow('密码箱文件不是有效的 JSON')
     } finally {

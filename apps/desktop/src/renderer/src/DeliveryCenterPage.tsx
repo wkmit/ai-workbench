@@ -559,10 +559,15 @@ export default function DeliveryCenterPage({ bootstrap, onRefresh, onNavigate }:
           </>
         ) : active ? (
           <>
-            <p className="delivery-template-source">来源：{active.sourceFileName} · {active.sourceFormat.toUpperCase()} · 已设为本项目当前格式</p>
+            <p className="delivery-template-source">
+              {active.id.startsWith('builtin:')
+                ? '来源：系统初始化模板 · 已设为本项目当前格式（可上传自己的模板替换，或从当前产出学习优化）'
+                : `来源：${active.sourceFileName} · ${active.sourceFormat.toUpperCase()} · 已设为本项目当前格式`}
+            </p>
             <details className="delivery-template-outline">
               <summary>{requiredCount} 个必需章节 · {optionalCount} 个可选章节 · 查看解析结果</summary>
               <ol>{active.sections.map((section) => <li key={section.normalized}>{section.title}{section.required === false ? <em className="delivery-template-optional">可选</em> : null}</li>)}</ol>
+              {(active.outline || []).length ? <div className="delivery-template-tables">子结构：{(active.outline || []).map((item) => item.title).join('；')}</div> : null}
               {active.tableHeaders.length ? <div className="delivery-template-tables">识别到表格：{active.tableHeaders.slice(0, 4).map((headers) => headers.slice(0, 4).join(' / ')).join('；')}</div> : null}
             </details>
             <div className="delivery-template-actions">
@@ -585,7 +590,7 @@ export default function DeliveryCenterPage({ bootstrap, onRefresh, onNavigate }:
             ) : null}
           </>
         ) : (
-          <p className="delivery-template-source">当前使用工作台内置标准章节与校验规则。上传你们项目的实际 {label} 文档即可解析为项目格式。</p>
+          <p className="delivery-template-source">当前使用系统初始化模板的章节与校验规则。上传你们项目的实际 {label} 文档即可解析为项目格式。</p>
         )}
         {candidates.length ? (
           <div className="delivery-template-candidates">

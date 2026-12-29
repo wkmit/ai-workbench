@@ -2335,6 +2335,7 @@ class Store(WorkbenchDomainMixin):
                 domains = []
             result.append({
                 "id": row["id"], "projectId": row["project_id"], "environmentId": row["environment_id"],
+                "type": row["type"] if "type" in row.keys() and row["type"] else "website",
                 "site": row["site"], "url": row["url"], "username": row["username"], "note": row["note"],
                 "strength": row["strength"], "hasPassword": bool(row["password_encrypted"]),
                 "passwordUpdatedAt": row["password_updated_at"] or "",
@@ -2446,22 +2447,9 @@ class Store(WorkbenchDomainMixin):
         return self.board_columns_list(card["project_id"])
 
     def delivery_templates_list(self, project_id: str) -> dict:
-        raw = self.db.execute(
-            "SELECT value FROM settings WHERE key = ?", (f"delivery_templates:{project_id}",)
-        ).fetchone()
-        try:
-            templates = json.loads(raw["value"]) if raw and raw["value"] else []
-            if not isinstance(templates, list):
-                templates = []
-        except Exception:
-            templates = []
-        def order(kind):
-            weight = {"active": 0, "candidate": 1}
-            selected = [dict(item) for item in templates if isinstance(item, dict) and item.get("kind") == kind]
-            selected.sort(key=lambda item: (weight.get(item.get("status"), 2), -(item.get("version") or 0),
-                                             str(item.get("updatedAt") or "")))
-            return selected
-        return {"brp": order("brp"), "prd": order("prd")}
+        # Use the shared template library so the initialized system template,
+        # required-flag defaults and ordering stay consistent with import/activate.
+        return delivery_templates.list_delivery_template_library(self.db, project_id)
 
     def mcp_audit_page(self, project_id: str, page=1, page_size=10) -> dict:
         size = min(100, max(1, int(page_size or 10)))
@@ -2886,20 +2874,7 @@ class Store(WorkbenchDomainMixin):
             raise ValueError("business unit still has versions")
         with self.db:
             self.db.execute("DELETE FROM code_repository_units WHERE business_unit_id = ?", (unit_id,))
-            linked = self.db.execute(
-                "SELECT id FROM code_repositories WHERE project_id = ? AND business_unit_id = ?",
-                (row["project_id"], unit_id)
-            ).fetchall()
-            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            for repository in linked:
-                nxt = self.db.execute(
-                    "SELECT business_unit_id FROM code_repository_units WHERE repository_id = ? ORDER BY rowid ASC LIMIT 1",
-                    (repository["id"],)
-                ).fetchone()
-                self.db.execute(
-                    "UPDATE code_repositories SET business_unit_id = ?, updated_at = ? WHERE id = ?",
-                    (nxt["business_unit_id"] if nxt else None, now, repository["id"])
-                )
+            self.db.execute("DELETE FROM code_repository_bindings WHERE business_unit_id = ?", (unit_id,))
             self.db.execute("DELETE FROM business_units WHERE id = ?", (unit_id,))
 
     def knowledge_status(self, project_id: str) -> dict:
@@ -3234,6 +3209,11 @@ class Store(WorkbenchDomainMixin):
             if server is not None:
                 return {"status": server.status()}
             return {"status": {"running": False, "port": 0, "token": "", "url": "", "extensionPath": params.get("extensionPath", "")}}
+        if method == "vault_fill_prepare":
+            server = getattr(self, "_python_vault_fill", None)
+            if server is None or not server.status().get("running"):
+                raise ValueError("填充服务未启动")
+            return {"intent": server.prepare_intent(params.get("entryId", ""), params.get("targetUrl", ""))}
         if method == "vault_fill_stop":
             server = getattr(self, "_python_vault_fill", None)
             if server is not None:
@@ -3490,7 +3470,7 @@ class Store(WorkbenchDomainMixin):
             return {"project": self.import_project(params.get("serialized", ""))}
         if method == "sync_code_repository":
             return {"result": code_index.sync_code_repository(
-                params.get("repository") or {}, params.get("cachePath") or None
+                params.get("repository") or {}, params.get("cachePath") or None, params.get("branch") or None
             )}
         if method == "list_repository_branches":
             return {"branches": code_index.list_repository_branches(
@@ -3507,7 +3487,8 @@ class Store(WorkbenchDomainMixin):
             return {"ok": True}
         if method == "save_code_repository_index":
             return {"repository": self.save_code_repository_index(
-                params.get("repositoryId", ""), params.get("index") or {}
+                params.get("repositoryId", ""), params.get("index") or {},
+                branch=params.get("branch") or None, commit_sha=params.get("commit") or params.get("commitSha") or None
             )}
         if method == "repository_update_preview":
             return {"preview": self.repository_update_preview(params.get("repositoryId", ""))}

@@ -18,6 +18,7 @@ import uuid
 
 import ai_client
 import delivery_spec
+from delivery_default_template import is_default_delivery_template
 import project_intelligence as intelligence
 import prototype_annotations
 import prototype_generator
@@ -29,6 +30,21 @@ _SELF_EVOLUTION_BLOCK_RE = re.compile(
 _SELF_EVOLUTION_STRIP_RE = re.compile(
     r"\n*<!-- SELF_EVOLUTION_ADDENDUM_START -->[\s\S]*?<!-- SELF_EVOLUTION_ADDENDUM_END -->\n*"
 )
+
+_VAULT_ENTRY_TYPES = (
+    "website", "mysql", "postgresql", "sqlserver", "oracle", "mongodb", "redis", "ssh", "other",
+)
+
+
+def _normalize_vault_entry_type(value, *, strict=False):
+    text = str(value or "").strip().lower()
+    if not text:
+        return "website"
+    if text in _VAULT_ENTRY_TYPES:
+        return text
+    if strict:
+        raise ValueError("不支持的凭据类型")
+    return "website"
 
 
 def _js_id(prefix):
@@ -355,7 +371,7 @@ class WorkbenchDomainMixin:
         project = self.db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not project:
             raise ValueError("项目不存在")
-        repositories = [item for item in self.code_repositories_list(project_id) if item.get("enabled")]
+        repositories = [item for item in self._repository_views(project_id) if item.get("enabled")]
         docs = self.documents_list(project_id)
         requirements = self.requirements_list(project_id)
         versions = self.versions_list(project_id)
@@ -551,8 +567,8 @@ class WorkbenchDomainMixin:
         prd = self.get_prd(project_id, version_id)
         risks = self.list_risk_items(project_id, version_id)
         unit_repos = [
-            repo for repo in self.code_repositories_list(project_id)
-            if repo.get("enabled") and self._repository_applies_to_unit(repo, version["business_unit_id"])
+            repo for repo in self._repository_views(project_id, version["business_unit_id"])
+            if repo.get("enabled")
         ]
         summary_lines = [
             f"版本：{version['label']}",
@@ -642,7 +658,7 @@ class WorkbenchDomainMixin:
         if not project:
             raise ValueError("项目不存在")
         trigger = str(options.get("trigger") or "auto")[:60]
-        repository_list = [repo for repo in self.code_repositories_list(project_id) if repo.get("enabled")]
+        repository_list = [repo for repo in self._repository_views(project_id) if repo.get("enabled")]
         units = self.business_units_list(project_id)
         requirements = [self.get_requirement_detail(item["id"]) for item in self.requirements_list(project_id)]
         documents = [{"title": item.get("title") or "", "type": item.get("type") or ""} for item in self.documents_list(project_id)]
@@ -1277,7 +1293,7 @@ class WorkbenchDomainMixin:
         return self._project_summary(row)
 
     def _seed_builtin_capabilities(self, project_id):
-        marker = f"builtin_capabilities_v5:{project_id}"
+        marker = f"builtin_capabilities_v7:{project_id}"
         if self._setting(marker):
             return
         now = iso_now()
@@ -1311,7 +1327,7 @@ class WorkbenchDomainMixin:
                     (skill["name"], skill["description"], instructions, now, skill_id),
                 )
                 self._record_capability_version(
-                    project_id, "skill", skill_id, self._skill(skill_id), "正式版 enterprise-v4"
+                    project_id, "skill", skill_id, self._skill(skill_id), "正式版 enterprise-v6"
                 )
             else:
                 self.db.execute(
@@ -1320,7 +1336,7 @@ class WorkbenchDomainMixin:
                     (skill_id, project_id, skill["name"], skill["description"], skill["instructions"], 1, now, now),
                 )
                 self._record_capability_version(
-                    project_id, "skill", skill_id, self._skill(skill_id), "正式版 enterprise-v4"
+                    project_id, "skill", skill_id, self._skill(skill_id), "正式版 enterprise-v6"
                 )
         workspace_path = self._workspace_path
         db_path = (pathlib.Path(workspace_path) / ".workbench" / "workbench.db").as_posix()
@@ -1348,72 +1364,173 @@ class WorkbenchDomainMixin:
 
     # ---- code repositories / existing functionality -----------------------
 
-    def code_repositories_list(self, project_id):
-        rows = self.db.execute(
-            "SELECT * FROM code_repositories WHERE project_id = ? ORDER BY rowid ASC", (project_id,)
-        ).fetchall()
-        valid_units = {unit["id"] for unit in self.business_units_list(project_id)}
-        bindings = self.db.execute(
-            "SELECT cru.repository_id, cru.business_unit_id FROM code_repository_units cru "
-            "JOIN code_repositories cr ON cr.id = cru.repository_id "
-            "WHERE cr.project_id = ? ORDER BY cru.rowid ASC", (project_id,)
-        ).fetchall()
-        units_by_repository = {}
-        for binding in bindings:
-            if binding["business_unit_id"] not in valid_units:
+    @staticmethod
+    def _parse_code_index(raw):
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(parsed, dict) and isinstance(parsed.get("fileCount"), (int, float)) and not isinstance(parsed.get("fileCount"), bool):
+            return parsed
+        return None
+
+    def code_repositories_list(self, project_id=None):
+        rows = self.db.execute("SELECT * FROM code_repositories ORDER BY rowid ASC").fetchall()
+        unit_projects = {row["id"]: row["project_id"] for row in self.db.execute("SELECT id, project_id FROM business_units").fetchall()}
+        binding_rows = self.db.execute("SELECT * FROM code_repository_bindings ORDER BY rowid ASC").fetchall()
+        branch_heads = {(row["repository_id"], row["branch"]): row for row in self.db.execute("SELECT * FROM code_repository_branches").fetchall()}
+        indexes = {(row["repository_id"], row["commit_sha"]): row for row in self.db.execute("SELECT * FROM code_repository_indexes").fetchall()}
+        bindings_by_repository = {}
+        for binding in binding_rows:
+            if binding["business_unit_id"] not in unit_projects:
                 continue
-            current = units_by_repository.setdefault(binding["repository_id"], [])
-            if binding["business_unit_id"] not in current:
-                current.append(binding["business_unit_id"])
+            bindings_by_repository.setdefault(binding["repository_id"], []).append(binding)
         result = []
         for row in rows:
-            unit_ids = units_by_repository.get(row["id"]) or []
-            if not unit_ids and row["business_unit_id"] in valid_units:
-                unit_ids = [row["business_unit_id"]]
-            index = None
-            try:
-                parsed = json.loads(row["index_json"] or "{}")
-                if isinstance(parsed, dict) and isinstance(parsed.get("fileCount"), (int, float)) and not isinstance(parsed.get("fileCount"), bool):
-                    index = parsed
-            except Exception:
-                index = None
+            all_bindings = bindings_by_repository.get(row["id"]) or []
+            scoped_bindings = [b for b in all_bindings if unit_projects.get(b["business_unit_id"]) == project_id] if project_id else list(all_bindings)
+            if project_id and not scoped_bindings:
+                continue
+            bindings = []
+            for binding in all_bindings:
+                head = branch_heads.get((binding["repository_id"], binding["branch"]))
+                index_row = indexes.get((binding["repository_id"], head["commit_sha"])) if head else None
+                parsed_index = self._parse_code_index(index_row["index_json"] if index_row else "")
+                item_binding = {
+                    "projectId": unit_projects.get(binding["business_unit_id"], ""),
+                    "businessUnitId": binding["business_unit_id"], "branch": binding["branch"] or "",
+                    "commit": head["commit_sha"] if head else "",
+                    "lastIndexedAt": index_row["indexed_at"] if index_row else "",
+                }
+                if parsed_index is not None:
+                    item_binding["index"] = parsed_index
+                bindings.append(item_binding)
+            primary_row = scoped_bindings[0] if scoped_bindings else (all_bindings[0] if all_bindings else None)
+            primary = None
+            if primary_row:
+                primary = next((b for b in bindings if b["projectId"] == unit_projects.get(primary_row["business_unit_id"]) and b["businessUnitId"] == primary_row["business_unit_id"] and b["branch"] == primary_row["branch"]), None)
+            legacy_index = primary.get("index") if primary else (None if all_bindings else self._parse_code_index(row["index_json"]))
             item = {
-                "id": row["id"], "projectId": row["project_id"], "name": row["name"], "path": row["path"],
+                "id": row["id"],
+                "projectId": (unit_projects.get(primary_row["business_unit_id"]) if primary_row else (project_id or row["project_id"])) or "",
+                "name": row["name"], "path": row["path"],
                 "sourceType": "remote" if row["source_type"] == "remote" else "local",
-                "remoteUrl": row["remote_url"] or "", "businessUnitId": unit_ids[0] if unit_ids else None,
-                "businessUnitIds": unit_ids, "module": row["module"] or "", "branch": row["branch"] or "",
+                "remoteUrl": row["remote_url"] or "",
+                "businessUnitId": primary_row["business_unit_id"] if primary_row else None,
+                "businessUnitIds": list(dict.fromkeys(b["business_unit_id"] for b in scoped_bindings)),
+                "module": row["module"] or "", "branch": primary_row["branch"] if primary_row else (row["branch"] or ""),
                 "description": row["description"] or "", "enabled": row["enabled"] != 0,
-                "lastIndexedAt": row["last_indexed_at"] or "", "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
+                "lastIndexedAt": primary["lastIndexedAt"] if primary else ("" if all_bindings else (row["last_indexed_at"] or "")),
+                "bindings": bindings,
+                "createdAt": row["created_at"], "updatedAt": row["updated_at"],
             }
-            if index is not None:
-                item["index"] = index
+            if legacy_index is not None:
+                item["index"] = legacy_index
             result.append(item)
         return result
 
-    def _resolve_repository_unit_ids(self, project_id, input):
-        valid = {unit["id"] for unit in self.business_units_list(project_id)}
-        if "businessUnitIds" in input:
-            requested = input.get("businessUnitIds") or []
+    def _repository_views(self, project_id, business_unit_id=None):
+        views = []
+        for repository in self.code_repositories_list(project_id):
+            bindings = [
+                b for b in (repository.get("bindings") or [])
+                if b.get("projectId") == project_id and (not business_unit_id or b.get("businessUnitId") == business_unit_id)
+            ]
+            for binding in bindings:
+                view = {
+                    **repository, "projectId": project_id, "businessUnitId": binding["businessUnitId"],
+                    "businessUnitIds": [binding["businessUnitId"]], "branch": binding["branch"],
+                    "lastIndexedAt": binding.get("lastIndexedAt", ""), "bindings": [binding],
+                }
+                view.pop("index", None)
+                if binding.get("index") is not None:
+                    view["index"] = binding["index"]
+                views.append(view)
+        return views
+
+    def _resolve_repository_bindings(self, project_id, input):
+        input = input or {}
+        requested = []
+        if isinstance(input.get("bindings"), list) and input.get("bindings"):
+            for raw in input.get("bindings"):
+                if not isinstance(raw, dict):
+                    continue
+                requested.append({
+                    "projectId": str(raw.get("projectId") or "").strip(),
+                    "businessUnitId": str(raw.get("businessUnitId") or "").strip(),
+                    "branch": str(raw.get("branch") or "").strip(),
+                })
         else:
-            requested = [input.get("businessUnitId")] if input.get("businessUnitId") else []
+            unit_ids = input.get("businessUnitIds")
+            if unit_ids is None:
+                unit_ids = [input.get("businessUnitId")] if input.get("businessUnitId") else []
+            for raw_unit in unit_ids or []:
+                requested.append({
+                    "projectId": str(project_id or "").strip(),
+                    "businessUnitId": str(raw_unit or "").strip(),
+                    "branch": str(input.get("branch") or "").strip(),
+                })
         result = []
-        for raw in requested:
-            unit_id = str(raw or "").strip()
-            if not unit_id or unit_id in result:
-                continue
-            if unit_id not in valid:
+        seen = set()
+        for binding in requested:
+            project_value = binding["projectId"]
+            unit_id = binding["businessUnitId"]
+            branch = binding["branch"]
+            if not project_value:
+                raise ValueError("请选择项目")
+            if not self.db.execute("SELECT id FROM projects WHERE id = ?", (project_value,)).fetchone():
+                raise ValueError("项目不存在")
+            if not unit_id:
+                raise ValueError("请选择业务单元")
+            if not self.db.execute("SELECT id FROM business_units WHERE id = ? AND project_id = ?", (unit_id, project_value)).fetchone():
                 raise ValueError("业务单元不存在")
-            result.append(unit_id)
+            if not branch:
+                raise ValueError("请为每个业务单元选择分支")
+            key = (project_value, unit_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(binding)
+        if not result:
+            raise ValueError("请至少选择一个项目与业务单元，并配置对应分支")
         return result
 
-    def _replace_repository_units(self, repository_id, unit_ids):
-        self.db.execute("DELETE FROM code_repository_units WHERE repository_id = ?", (repository_id,))
-        for unit_id in unit_ids:
+    def _replace_repository_bindings(self, repository_id, bindings):
+        now = iso_now()
+        previous = {}
+        for row in self.db.execute(
+            "SELECT project_id, business_unit_id, created_at FROM code_repository_bindings WHERE repository_id = ?",
+            (repository_id,),
+        ).fetchall():
+            previous[(row["project_id"], row["business_unit_id"])] = row["created_at"]
+        self.db.execute("DELETE FROM code_repository_bindings WHERE repository_id = ?", (repository_id,))
+        for binding in bindings:
+            created_at = previous.get((binding["projectId"], binding["businessUnitId"])) or now
             self.db.execute(
-                "INSERT OR IGNORE INTO code_repository_units (repository_id, business_unit_id) VALUES (?, ?)",
-                (repository_id, unit_id),
+                "INSERT INTO code_repository_bindings (repository_id, project_id, business_unit_id, branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (repository_id, binding["projectId"], binding["businessUnitId"], binding["branch"], created_at, now),
             )
+        first = bindings[0]
+        self.db.execute(
+            "UPDATE code_repositories SET project_id = ?, business_unit_id = ?, branch = ? WHERE id = ?",
+            (first["projectId"], first["businessUnitId"], first["branch"], repository_id),
+        )
+        active_branches = list(dict.fromkeys(binding["branch"] for binding in bindings))
+        if active_branches:
+            placeholders = ",".join("?" for _ in active_branches)
+            self.db.execute(
+                f"DELETE FROM code_repository_branches WHERE repository_id = ? AND branch NOT IN ({placeholders})",
+                (repository_id, *active_branches),
+            )
+        else:
+            self.db.execute("DELETE FROM code_repository_branches WHERE repository_id = ?", (repository_id,))
+        self.db.execute(
+            "DELETE FROM code_repository_indexes WHERE repository_id = ? AND commit_sha <> '' "
+            "AND commit_sha NOT IN (SELECT commit_sha FROM code_repository_branches WHERE repository_id = ? AND commit_sha <> '')",
+            (repository_id, repository_id),
+        )
 
     def create_code_repository(self, project_id, input):
         input = input or {}
@@ -1430,30 +1547,31 @@ class WorkbenchDomainMixin:
                 raise ValueError("在线代码库地址格式不支持")
             if not repository_path:
                 repository_path = str(pathlib.Path(self._workspace_path) / ".workbench" / "code-repositories" / repository_id)
-        unit_ids = self._resolve_repository_unit_ids(project_id, input)
+        bindings = self._resolve_repository_bindings(project_id, input)
         remote_name = ""
         if source_type == "remote":
             parts = [part for part in re.split(r"[\\/]", remote_url) if part]
             remote_name = re.sub(r"\.git$", "", parts[-1], flags=re.I) if parts else ""
         name = str(input.get("name") or "").strip() or remote_name or pathlib.Path(repository_path).name or "代码库"
         now = iso_now()
+        first = bindings[0]
         try:
             self.db.execute(
                 "INSERT INTO code_repositories (id, project_id, name, path, source_type, remote_url, business_unit_id, "
                 "module, branch, description, enabled, index_json, last_indexed_at, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '', ?, ?)",
-                (repository_id, project_id, name, repository_path, source_type, remote_url, unit_ids[0] if unit_ids else None,
-                 str(input.get("module") or "").strip(), str(input.get("branch") or "").strip(),
-                 str(input.get("description") or "").strip(), 0 if input.get("enabled") is False else 1, now, now),
+                (repository_id, first["projectId"], name, repository_path, source_type, remote_url, first["businessUnitId"],
+                 str(input.get("module") or "").strip(), first["branch"], str(input.get("description") or "").strip(),
+                 0 if input.get("enabled") is False else 1, now, now),
             )
-            self._replace_repository_units(repository_id, unit_ids)
+            self._replace_repository_bindings(repository_id, bindings)
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
-        return next(item for item in self.code_repositories_list(project_id) if item["id"] == repository_id)
+        return next(item for item in self.code_repositories_list() if item["id"] == repository_id)
 
-    def update_code_repository(self, repository_id, input):
+    def update_code_repository(self, repository_id, input, project_id=None):
         input = input or {}
         row = self.db.execute("SELECT * FROM code_repositories WHERE id = ?", (repository_id,)).fetchone()
         if not row:
@@ -1469,82 +1587,150 @@ class WorkbenchDomainMixin:
             raise ValueError("代码库路径不能为空")
         if source_type == "remote" and not remote_url:
             raise ValueError("在线代码库地址不能为空")
-        binding_changed = "businessUnitIds" in input or "businessUnitId" in input
-        current_units = self._resolve_repository_unit_ids(row["project_id"], input) if binding_changed else next(
-            (item.get("businessUnitIds") or [] for item in self.code_repositories_list(row["project_id"]) if item["id"] == repository_id), []
-        )
+        current = next((item for item in self.code_repositories_list() if item["id"] == repository_id), None)
+        existing_bindings = [
+            {"projectId": b["projectId"], "businessUnitId": b["businessUnitId"], "branch": b["branch"]}
+            for b in ((current or {}).get("bindings") or [])
+        ]
+        next_bindings = None
+        if isinstance(input.get("bindings"), list) and input.get("bindings"):
+            next_bindings = self._resolve_repository_bindings(project_id or row["project_id"], input)
+        elif input.get("businessUnitIds") is not None or input.get("businessUnitId") is not None:
+            target_project = project_id or row["project_id"]
+            base = [b for b in existing_bindings if b["projectId"] != target_project]
+            next_bindings = self._resolve_repository_bindings(target_project, {**input, "bindings": None}) + base
+        elif input.get("branch") is not None:
+            branch = str(input.get("branch") or "").strip()
+            if not branch:
+                raise ValueError("分支不能为空")
+            if existing_bindings:
+                next_bindings = [{**b, "branch": branch} for b in existing_bindings]
         name = row["name"] if input.get("name") is None else (str(input.get("name") or "").strip() or row["name"])
         module = row["module"] or "" if input.get("module") is None else str(input.get("module") or "").strip()
-        branch = row["branch"] if input.get("branch") is None else str(input.get("branch") or "").strip()
         description = row["description"] if input.get("description") is None else str(input.get("description") or "").strip()
         enabled = row["enabled"] if input.get("enabled") is None else (1 if input.get("enabled") else 0)
         now = iso_now()
         try:
             self.db.execute(
-                "UPDATE code_repositories SET name = ?, path = ?, source_type = ?, remote_url = ?, business_unit_id = ?, "
-                "module = ?, branch = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?",
-                (name, repository_path, source_type, remote_url, current_units[0] if current_units else None,
-                 module, branch, description, enabled, now, repository_id),
+                "UPDATE code_repositories SET name = ?, path = ?, source_type = ?, remote_url = ?, module = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                (name, repository_path, source_type, remote_url, module, description, enabled, now, repository_id),
             )
-            if binding_changed:
-                self._replace_repository_units(repository_id, current_units)
+            if next_bindings:
+                self._replace_repository_bindings(repository_id, next_bindings)
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
-        return next(item for item in self.code_repositories_list(row["project_id"]) if item["id"] == repository_id)
+        return next(item for item in self.code_repositories_list() if item["id"] == repository_id)
 
     def remove_code_repository(self, repository_id):
         if not self.db.execute("SELECT id FROM code_repositories WHERE id = ?", (repository_id,)).fetchone():
             raise ValueError("代码库不存在")
         try:
+            self.db.execute("DELETE FROM code_repository_bindings WHERE repository_id = ?", (repository_id,))
+            self.db.execute("DELETE FROM code_repository_branches WHERE repository_id = ?", (repository_id,))
+            self.db.execute("DELETE FROM code_repository_indexes WHERE repository_id = ?", (repository_id,))
             self.db.execute("DELETE FROM code_repository_units WHERE repository_id = ?", (repository_id,))
             self.db.execute("DELETE FROM code_repositories WHERE id = ?", (repository_id,))
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
+        try:
+            import shutil
+            cache_root = pathlib.Path(self._workspace_path) / ".workbench" / "code-repositories" / repository_id
+            if cache_root.exists():
+                shutil.rmtree(cache_root, ignore_errors=True)
+        except Exception:
+            pass
 
-    def save_code_repository_index(self, repository_id, index):
+    def record_code_repository_branch(self, repository_id, branch, commit_sha):
+        branch = str(branch or "").strip()
+        if not branch:
+            return
+        now = iso_now()
+        self.db.execute(
+            "INSERT INTO code_repository_branches (repository_id, branch, commit_sha, fetched_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(repository_id, branch) DO UPDATE SET commit_sha = excluded.commit_sha, fetched_at = excluded.fetched_at",
+            (repository_id, branch, str(commit_sha or ""), now),
+        )
+
+    def save_code_repository_index(self, repository_id, index, branch=None, commit_sha=None):
         row = self.db.execute("SELECT * FROM code_repositories WHERE id = ?", (repository_id,)).fetchone()
         if not row:
             raise ValueError("代码库不存在")
         now = iso_now()
+        if commit_sha:
+            self.db.execute(
+                "INSERT INTO code_repository_indexes (repository_id, commit_sha, branch, index_json, indexed_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(repository_id, commit_sha) DO UPDATE SET branch = excluded.branch, index_json = excluded.index_json, indexed_at = excluded.indexed_at",
+                (repository_id, str(commit_sha), str(branch or "").strip(), _json_compact(index or {}), now),
+            )
+            if branch:
+                self.record_code_repository_branch(repository_id, branch, commit_sha)
         self.db.execute(
             "UPDATE code_repositories SET index_json = ?, last_indexed_at = ?, updated_at = ? WHERE id = ?",
             (_json_compact(index or {}), now, now, repository_id),
         )
         self.db.commit()
-        return next(item for item in self.code_repositories_list(row["project_id"]) if item["id"] == repository_id)
+        return next(item for item in self.code_repositories_list() if item["id"] == repository_id)
 
     def repository_update_preview(self, repository_id):
         import code_index
-        row = self.db.execute("SELECT project_id FROM code_repositories WHERE id = ?", (repository_id,)).fetchone()
-        if not row:
-            raise ValueError("代码库不存在")
-        repository = next((item for item in self.code_repositories_list(row["project_id"]) if item["id"] == repository_id), None)
+        repository = next((item for item in self.code_repositories_list() if item["id"] == repository_id), None)
         if not repository:
             raise ValueError("代码库不存在")
-        project_id = repository["projectId"]
-        units = self.business_units_list(project_id)
-        unit_ids = repository.get("businessUnitIds") or []
-        unit_name = "、".join(next((unit["name"] for unit in units if unit["id"] == unit_id), "未知业务单元") for unit_id in unit_ids) if unit_ids else "全项目"
         cache_path = str(pathlib.Path(self._workspace_path) / ".workbench" / "code-repositories" / repository_id)
-        synced = code_index.sync_code_repository(repository, cache_path)
-        index = code_index.scan_code_repository(synced["path"])
-        next_repository = {**repository, "branch": synced.get("branch") or repository.get("branch") or "", "index": index}
-        changes = code_index.diff_repository_memory(
-            code_index.repository_memory_parts(repository, unit_name),
-            code_index.repository_memory_parts(next_repository, unit_name),
-        )
+        branches = []
+        seen_branches = set()
+        for binding in repository.get("bindings") or []:
+            branch = binding.get("branch") or ""
+            if branch in seen_branches:
+                continue
+            seen_branches.add(branch)
+            branches.append(branch)
+        units_by_id = {}
+        for binding in repository.get("bindings") or []:
+            project_units = self.business_units_list(binding.get("projectId") or repository.get("projectId") or "")
+            unit = next((item for item in project_units if item["id"] == binding.get("businessUnitId")), None)
+            units_by_id[binding.get("businessUnitId")] = unit["name"] if unit else "未知业务单元"
+        unit_name = "、".join(dict.fromkeys(units_by_id.values())) or "未关联业务单元"
+        prepared = []
+        changes = []
+        has_existing = False
+        for branch in branches:
+            synced = code_index.sync_code_repository(repository, cache_path, branch or None)
+            index = code_index.scan_code_repository(synced["path"])
+            synced_branch = synced.get("branch") or branch
+            before_binding = next((b for b in repository.get("bindings") or [] if b.get("branch") == synced_branch), None)
+            before_index = before_binding.get("index") if before_binding else None
+            before_repo = {**repository, "branch": synced_branch, "businessUnitIds": [before_binding.get("businessUnitId")] if before_binding else [], "bindings": []}
+            before_repo.pop("index", None)
+            if before_index is not None:
+                before_repo["index"] = before_index
+            next_repo = {**repository, "branch": synced_branch, "index": index, "bindings": []}
+            branch_changes = code_index.diff_repository_memory(
+                code_index.repository_memory_parts(before_repo, unit_name),
+                code_index.repository_memory_parts(next_repo, unit_name),
+            )
+            if before_index is not None:
+                has_existing = True
+            for change in branch_changes:
+                changes.append({**change, "label": f"{branch}: {change.get('label', '')}" if len(branches) > 1 else change.get("label", "")})
+            prepared.append({"branch": synced_branch, "commit": synced.get("commit") or "", "index": index})
         pending = getattr(self, "_pending_repository_updates", None)
         if pending is None:
             pending = self._pending_repository_updates = {}
-        pending[repository_id] = {"branch": next_repository["branch"], "index": index}
+        pending[repository_id] = {"branches": prepared}
         return {
             "repositoryId": repository_id, "repositoryName": repository["name"], "unitName": unit_name,
-            "branch": next_repository["branch"], "hasExistingMemory": bool(repository.get("index")),
-            "changed": bool(repository.get("index")) and len(changes) > 0, "changes": changes,
+            "branch": "、".join(branches), "branches": [
+                {"projectId": binding.get("projectId"), "businessUnitId": binding.get("businessUnitId"),
+                 "unitName": units_by_id.get(binding.get("businessUnitId"), ""), "branch": binding.get("branch"),
+                 "commit": (next((p["commit"] for p in prepared if p["branch"] == binding.get("branch")), ""))}
+                for binding in repository.get("bindings") or []
+            ],
+            "hasExistingMemory": has_existing, "changed": has_existing and len(changes) > 0, "changes": changes,
         }
 
     def repository_apply_update(self, repository_id):
@@ -1552,18 +1738,26 @@ class WorkbenchDomainMixin:
         row = self.db.execute("SELECT project_id FROM code_repositories WHERE id = ?", (repository_id,)).fetchone()
         if not row:
             raise ValueError("代码库不存在")
-        repository = next(item for item in self.code_repositories_list(row["project_id"]) if item["id"] == repository_id)
+        repository = next(item for item in self.code_repositories_list() if item["id"] == repository_id)
         pending_map = getattr(self, "_pending_repository_updates", None)
         if pending_map is None:
             pending_map = self._pending_repository_updates = {}
         pending = pending_map.get(repository_id)
         if not pending:
             cache_path = str(pathlib.Path(self._workspace_path) / ".workbench" / "code-repositories" / repository_id)
-            synced = code_index.sync_code_repository(repository, cache_path)
-            pending = {"branch": synced.get("branch") or repository.get("branch") or "", "index": code_index.scan_code_repository(synced["path"])}
-        if pending.get("branch") and pending["branch"] != repository.get("branch"):
-            self.update_code_repository(repository_id, {"branch": pending["branch"]})
-        saved = self.save_code_repository_index(repository_id, pending["index"])
+            prepared = []
+            seen = set()
+            for binding in repository.get("bindings") or []:
+                branch = binding.get("branch") or ""
+                if branch in seen:
+                    continue
+                seen.add(branch)
+                synced = code_index.sync_code_repository(repository, cache_path, branch or None)
+                prepared.append({"branch": synced.get("branch") or branch, "commit": synced.get("commit") or "", "index": code_index.scan_code_repository(synced["path"])})
+            pending = {"branches": prepared}
+        saved = None
+        for item in pending.get("branches") or []:
+            saved = self.save_code_repository_index(repository_id, item.get("index") or {}, branch=item.get("branch"), commit_sha=item.get("commit"))
         pending_map.pop(repository_id, None)
         return {"repositoryId": repository_id, "repository": saved, "repositories": self.code_repositories_list(row["project_id"])}
 
@@ -1577,7 +1771,7 @@ class WorkbenchDomainMixin:
         project = self.db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not project:
             return None
-        repositories = [item for item in self.code_repositories_list(project_id) if item.get("enabled")]
+        repositories = [item for item in self._repository_views(project_id) if item.get("enabled")]
         units = self.business_units_list(project_id)
         lines = [
             "# 代码库理解报告", "", f"项目：{project['name']}",
@@ -1642,7 +1836,10 @@ class WorkbenchDomainMixin:
     def code_load_start(self, project_id, repository_ids=None):
         import code_index
         all_repositories = self.code_repositories_list(project_id)
-        requested = list(repository_ids or []) if repository_ids else [item["id"] for item in all_repositories if item.get("enabled") and not item.get("index")]
+        requested = list(repository_ids or []) if repository_ids else [
+            item["id"] for item in all_repositories
+            if item.get("enabled") and any(not binding.get("index") for binding in item.get("bindings") or [])
+        ]
         valid = []
         for repository_id in requested:
             if repository_id and repository_id not in valid and any(item["id"] == repository_id and item.get("enabled") for item in all_repositories):
@@ -1662,11 +1859,18 @@ class WorkbenchDomainMixin:
                 if not repository:
                     raise ValueError("代码库不存在或当前项目已切换")
                 cache_path = str(pathlib.Path(self._workspace_path) / ".workbench" / "code-repositories" / repository_id)
-                synced = code_index.sync_code_repository(repository, cache_path)
-                if synced.get("branch") and synced["branch"] != repository.get("branch"):
-                    self.update_code_repository(repository_id, {"branch": synced["branch"]})
-                summary = code_index.scan_code_repository(synced["path"])
-                self.save_code_repository_index(repository_id, summary)
+                branches = []
+                for binding in repository.get("bindings") or []:
+                    branch = binding.get("branch") or ""
+                    if branch not in branches:
+                        branches.append(branch)
+                for branch in branches:
+                    synced = code_index.sync_code_repository(repository, cache_path, branch or None)
+                    summary = code_index.scan_code_repository(synced["path"])
+                    self.save_code_repository_index(
+                        repository_id, summary, branch=synced.get("branch") or branch,
+                        commit_sha=synced.get("commit") or "",
+                    )
                 try:
                     self.refresh_project_memory(project_id)
                     for version in self.versions_list(project_id):
@@ -1709,10 +1913,22 @@ class WorkbenchDomainMixin:
             "documents": rows("SELECT * FROM documents WHERE project_id = ? ORDER BY rowid", project_id),
             "prdDocuments": rows("SELECT * FROM prd_documents WHERE project_id = ? ORDER BY rowid", project_id),
             "boardCards": rows("SELECT * FROM board_cards WHERE project_id = ? ORDER BY rowid", project_id),
-            "codeRepositories": rows("SELECT * FROM code_repositories WHERE project_id = ? ORDER BY rowid", project_id),
+            "codeRepositories": rows(
+                "SELECT cr.* FROM code_repositories cr WHERE cr.id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY cr.rowid",
+                project_id),
             "codeRepositoryUnits": rows(
-                "SELECT cru.repository_id, cru.business_unit_id FROM code_repository_units cru "
-                "JOIN code_repositories cr ON cr.id = cru.repository_id WHERE cr.project_id = ? ORDER BY cru.rowid", project_id),
+                "SELECT b.repository_id, b.business_unit_id FROM code_repository_bindings b WHERE b.project_id = ? ORDER BY b.rowid", project_id),
+            "codeRepositoryBindings": rows(
+                "SELECT repository_id, project_id, business_unit_id, branch, created_at, updated_at FROM code_repository_bindings WHERE project_id = ? ORDER BY rowid",
+                project_id),
+            "codeRepositoryBranches": rows(
+                "SELECT br.repository_id, br.branch, br.commit_sha, br.fetched_at FROM code_repository_branches br "
+                "WHERE br.repository_id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY br.rowid",
+                project_id),
+            "codeRepositoryIndexes": rows(
+                "SELECT ix.repository_id, ix.commit_sha, ix.branch, ix.index_json, ix.indexed_at FROM code_repository_indexes ix "
+                "WHERE ix.repository_id IN (SELECT DISTINCT b.repository_id FROM code_repository_bindings b WHERE b.project_id = ?) ORDER BY ix.rowid",
+                project_id),
             "skills": rows("SELECT * FROM skills WHERE project_id = ? ORDER BY rowid", project_id),
             "workflows": rows("SELECT * FROM workflows WHERE project_id = ? ORDER BY rowid", project_id),
             "mcpServers": [{**row, "env_json": "{}"} for row in rows(
@@ -1789,16 +2005,51 @@ class WorkbenchDomainMixin:
                      str(row.get("branch") or ""), str(row.get("description") or ""), 0 if row.get("enabled") == 0 else 1,
                      row.get("index_json") if isinstance(row.get("index_json"), str) and row.get("index_json") else "{}",
                      str(row.get("last_indexed_at") or ""), str(row.get("created_at") or imported_now), str(row.get("updated_at") or imported_now)))
-            bindings = {}
-            for binding in items("codeRepositoryUnits"):
-                repo_id, unit_id = repo_map.get(binding.get("repository_id")), unit_map.get(binding.get("business_unit_id"))
-                if repo_id and unit_id and unit_id not in bindings.setdefault(repo_id, []): bindings[repo_id].append(unit_id)
+            bindings_by_repository = {}
+            def add_binding(repo_id, unit_id, branch):
+                current = bindings_by_repository.setdefault(repo_id, [])
+                if any(item["projectId"] == project_id and item["businessUnitId"] == unit_id for item in current):
+                    return
+                current.append({"projectId": project_id, "businessUnitId": unit_id, "branch": branch})
+            for binding in items("codeRepositoryBindings"):
+                repo_id = repo_map.get(binding.get("repository_id"))
+                unit_id = unit_map.get(binding.get("business_unit_id"))
+                if repo_id and unit_id:
+                    add_binding(repo_id, unit_id, str(binding.get("branch") or "").strip())
+            legacy_units = items("codeRepositoryUnits")
             for row in repo_rows:
-                repo_id = repo_map.get(row.get("id")) if isinstance(row, dict) else None
-                if not repo_id: continue
-                unit_ids = bindings.get(repo_id) or ([unit_map[row["business_unit_id"]]] if row.get("business_unit_id") in unit_map else [])
-                self._replace_repository_units(repo_id, unit_ids)
-                self.db.execute("UPDATE code_repositories SET business_unit_id = ? WHERE id = ?", (unit_ids[0] if unit_ids else None, repo_id))
+                if not isinstance(row, dict):
+                    continue
+                repo_id = repo_map.get(row.get("id"))
+                if not repo_id:
+                    continue
+                legacy_unit_ids = [
+                    unit_map.get(binding.get("business_unit_id"))
+                    for binding in legacy_units if binding.get("repository_id") == row.get("id")
+                ]
+                legacy_unit_ids = [unit_id for unit_id in legacy_unit_ids if unit_id]
+                if not legacy_unit_ids and row.get("business_unit_id") in unit_map:
+                    legacy_unit_ids = [unit_map.get(row.get("business_unit_id"))]
+                if not legacy_unit_ids:
+                    legacy_unit_ids = list(unit_map.values())
+                for unit_id in legacy_unit_ids:
+                    add_binding(repo_id, unit_id, str(row.get("branch") or "").strip())
+            for repo_id, repo_bindings in bindings_by_repository.items():
+                if repo_bindings:
+                    self._replace_repository_bindings(repo_id, repo_bindings)
+            for row in items("codeRepositoryBranches"):
+                repo_id = repo_map.get(row.get("repository_id"))
+                if repo_id and row.get("branch"):
+                    self.record_code_repository_branch(repo_id, str(row.get("branch")), str(row.get("commit_sha") or ""))
+            for row in items("codeRepositoryIndexes"):
+                repo_id = repo_map.get(row.get("repository_id"))
+                if not repo_id or not row.get("commit_sha"):
+                    continue
+                self.db.execute(
+                    "INSERT OR REPLACE INTO code_repository_indexes (repository_id, commit_sha, branch, index_json, indexed_at) VALUES (?, ?, ?, ?, ?)",
+                    (repo_id, str(row.get("commit_sha")), str(row.get("branch") or ""),
+                     row.get("index_json") if isinstance(row.get("index_json"), str) and row.get("index_json") else "{}",
+                     str(row.get("indexed_at") or imported_now)))
             req_map = {}
             for row in items("requirements"):
                 new_id = _js_id("req"); req_map[row.get("id")] = new_id
@@ -1885,8 +2136,7 @@ class WorkbenchDomainMixin:
                 ("prd_documents", "project_id = ?", (project_id,)), ("documents", "project_id = ?", (project_id,)),
                 ("document_versions", "project_id = ?", (project_id,)), ("document_folders", "project_id = ?", (project_id,)),
                 ("versions", "project_id = ?", (project_id,)), ("business_units", "project_id = ?", (project_id,)),
-                ("code_repository_units", "repository_id IN (SELECT id FROM code_repositories WHERE project_id = ?)", (project_id,)),
-                ("code_repositories", "project_id = ?", (project_id,)), ("memory_items", "project_id = ?", (project_id,)),
+                ("memory_items", "project_id = ?", (project_id,)),
                 ("memory_evolution_runs", "project_id = ?", (project_id,)), ("board_cards", "project_id = ?", (project_id,)),
                 ("control_messages", "session_id IN (SELECT id FROM control_sessions WHERE project_id = ?)", (project_id,)),
                 ("control_sessions", "project_id = ?", (project_id,)), ("sandbox_items", "project_id = ?", (project_id,)),
@@ -1903,7 +2153,16 @@ class WorkbenchDomainMixin:
                     self.db.execute(f"DELETE FROM {table} WHERE {clause}", params)
                 except sqlite3.OperationalError:
                     pass
-            for version in ("v1", "v2", "v3", "v4", "v5"):
+            self.db.execute("DELETE FROM code_repository_bindings WHERE project_id = ?", (project_id,))
+            orphan_repositories = self.db.execute(
+                "SELECT id FROM code_repositories WHERE NOT EXISTS (SELECT 1 FROM code_repository_bindings b WHERE b.repository_id = code_repositories.id)"
+            ).fetchall()
+            for repository in orphan_repositories:
+                self.db.execute("DELETE FROM code_repository_branches WHERE repository_id = ?", (repository["id"],))
+                self.db.execute("DELETE FROM code_repository_indexes WHERE repository_id = ?", (repository["id"],))
+                self.db.execute("DELETE FROM code_repository_units WHERE repository_id = ?", (repository["id"],))
+                self.db.execute("DELETE FROM code_repositories WHERE id = ?", (repository["id"],))
+            for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7"):
                 self.db.execute("DELETE FROM settings WHERE key = ?", (f"builtin_capabilities_{version}:{project_id}",))
             self.db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
             self.db.commit()
@@ -1961,6 +2220,9 @@ class WorkbenchDomainMixin:
 
     @staticmethod
     def _repository_applies_to_unit(repository, business_unit_id):
+        bindings = repository.get("bindings") or []
+        if bindings:
+            return bool(business_unit_id and any(binding.get("businessUnitId") == business_unit_id for binding in bindings))
         units = repository.get("businessUnitIds") or []
         return not units or bool(business_unit_id and business_unit_id in units)
 
@@ -1993,14 +2255,15 @@ class WorkbenchDomainMixin:
         site = str(input.get("site") or "").strip()
         if not site:
             raise ValueError("站点名称不能为空")
+        entry_type = _normalize_vault_entry_type(input.get("type"), strict=True)
         self._assert_vault_environment(project_id, input.get("environmentId", ""))
         entry_id = _js_id("vault")
         now = iso_now()
         self.db.execute(
-            "INSERT INTO vault_entries (id, project_id, environment_id, site, url, username, password_encrypted, note, strength, "
+            "INSERT INTO vault_entries (id, project_id, environment_id, type, site, url, username, password_encrypted, note, strength, "
             "password_updated_at, allow_reveal, allow_copy, allow_auto_fill, allowed_domains_json, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (entry_id, project_id, input.get("environmentId", ""), site, str(input.get("url") or "").strip(),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (entry_id, project_id, input.get("environmentId", ""), entry_type, site, str(input.get("url") or "").strip(),
              str(input.get("username") or "").strip(), input.get("passwordEncrypted") or "", str(input.get("note") or "").strip(),
              input.get("strength") or "", now, 0 if input.get("allowReveal") is False else 1,
              0 if input.get("allowCopy") is False else 1, 1 if input.get("allowAutoFill") else 0,
@@ -2020,12 +2283,17 @@ class WorkbenchDomainMixin:
         site = str(input.get("site") if input.get("site") is not None else row["site"]).strip()
         if not site:
             raise ValueError("站点名称不能为空")
+        entry_type = (
+            _normalize_vault_entry_type(row["type"] if "type" in row.keys() else "website")
+            if input.get("type") is None
+            else _normalize_vault_entry_type(input.get("type"), strict=True)
+        )
         domains = _parse_list(row["allowed_domains_json"] or "[]") if input.get("allowedDomains") is None else self._normalize_domains(input.get("allowedDomains"))
         password_changed = bool(input.get("passwordEncrypted"))
         self.db.execute(
-            "UPDATE vault_entries SET environment_id = ?, site = ?, url = ?, username = ?, password_encrypted = ?, note = ?, "
+            "UPDATE vault_entries SET environment_id = ?, type = ?, site = ?, url = ?, username = ?, password_encrypted = ?, note = ?, "
             "strength = ?, password_updated_at = ?, allow_reveal = ?, allow_copy = ?, allow_auto_fill = ?, allowed_domains_json = ?, updated_at = ? WHERE id = ?",
-            (input.get("environmentId") if input.get("environmentId") is not None else row["environment_id"], site,
+            (input.get("environmentId") if input.get("environmentId") is not None else row["environment_id"], entry_type, site,
              input.get("url") if input.get("url") is not None else row["url"],
              input.get("username") if input.get("username") is not None else row["username"],
              input.get("passwordEncrypted") if input.get("passwordEncrypted") is not None else row["password_encrypted"],
@@ -2051,7 +2319,8 @@ class WorkbenchDomainMixin:
         for entry in self.vault_entries_list(project_id):
             row = self.db.execute("SELECT password_encrypted FROM vault_entries WHERE id = ?", (entry["id"],)).fetchone()
             entries.append({
-                "environmentId": entry["environmentId"], "site": entry["site"], "url": entry["url"],
+                "environmentId": entry["environmentId"], "type": entry.get("type") or "website",
+                "site": entry["site"], "url": entry["url"],
                 "username": entry["username"], "passwordEncrypted": row["password_encrypted"], "note": entry["note"],
                 "strength": entry["strength"], "passwordUpdatedAt": entry["passwordUpdatedAt"],
                 "allowReveal": entry["allowReveal"], "allowCopy": entry["allowCopy"], "allowAutoFill": entry["allowAutoFill"],
@@ -2101,7 +2370,8 @@ class WorkbenchDomainMixin:
             if not environment_id or not site or not password_encrypted:
                 continue
             created = self.create_vault_entry(project_id, {
-                "environmentId": environment_id, "site": site, "url": str(item.get("url") or ""),
+                "environmentId": environment_id, "type": _normalize_vault_entry_type(item.get("type")),
+                "site": site, "url": str(item.get("url") or ""),
                 "username": str(item.get("username") or ""), "passwordEncrypted": password_encrypted,
                 "note": str(item.get("note") or ""), "strength": str(item.get("strength") or "中"),
                 "allowReveal": item.get("allowReveal") is not False, "allowCopy": item.get("allowCopy") is not False,
@@ -2150,6 +2420,8 @@ class WorkbenchDomainMixin:
         env_names = {env["id"]: env.get("name", "") for env in environments}
         result = []
         for entry in self.vault_entries_list(project_id):
+            if (entry.get("type") or "website") != "website":
+                continue
             if not entry.get("allowAutoFill"):
                 continue
             patterns = entry.get("allowedDomains") or ([host_of(entry.get("url"))] if entry.get("url") else [])
@@ -2182,8 +2454,8 @@ class WorkbenchDomainMixin:
         units = self.business_units_list(project_id)
         business_unit_id = options.get("businessUnitId")
         repositories = [
-            repo for repo in self.code_repositories_list(project_id)
-            if repo.get("enabled") and (not business_unit_id or self._repository_applies_to_unit(repo, business_unit_id))
+            repo for repo in self._repository_views(project_id, business_unit_id)
+            if repo.get("enabled")
         ]
         snapshot_repositories = [
             intelligence.to_existing_functionality_repository(repo, intelligence.repository_scope_label(repo, units))
@@ -2251,7 +2523,7 @@ class WorkbenchDomainMixin:
                 content = delivery_spec.strip_model_markdown_fence(response.get("content") or "")
                 mode = "model"
             else:
-                if template:
+                if template and not is_default_delivery_template(template):
                     raise ValueError(f"项目已启用自定义 BRP 模板「{template.get('name', '')} v{template.get('version', '')}」，本地结构化草稿只支持内置格式。请配置可用模型后生成。")
                 content = delivery_spec.build_local_brp_draft(context)
             if not re.match(r"^#\s+", content):
@@ -2279,7 +2551,7 @@ class WorkbenchDomainMixin:
                 draft = delivery_spec.parse_model_prd(response.get("content") or "")
                 mode = "model"
             else:
-                if template:
+                if template and not is_default_delivery_template(template):
                     raise ValueError(f"项目已启用自定义 PRD 模板「{template.get('name', '')} v{template.get('version', '')}」，本地结构化草稿只支持内置格式。请配置可用模型后生成。")
                 draft = delivery_spec.build_local_prd_draft(self.db, context)
             errors = delivery_spec.preflight_prd_draft(context, draft, template)
@@ -2529,59 +2801,10 @@ class WorkbenchDomainMixin:
 
     def generate_brp(self, project_id, version_id=None):
         context = self.resolve_document_context(project_id, {"versionId": version_id or None})
-        version = self.db.execute("SELECT * FROM versions WHERE id = ?", (context["versionId"],)).fetchone()
-        project = self.db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        requirements = [item for item in self.requirements_list(project_id) if item.get("versionLabel") == version["label"]]
-        paragraphs = [
-            f"# 版本 {version['label']} BRP", "",
-            f"> 业务需求说明（纯文字版）· {context['unitName']} · {context['versionLabel']}", "",
-            "一、版本概述", version["summary"] or project["summary"] or f"版本 {version['label']} 的业务目标。", "",
-        ]
-        if project["summary"]:
-            paragraphs.extend(["二、业务背景", project["summary"], ""])
-        existing_logic = self.get_existing_functionality_snapshot(project_id, {
-            "businessUnitId": version["business_unit_id"],
-            "text": " ".join(f"{item.get('title') or ''} {item.get('summary') or ''}" for item in requirements),
-        })
-        paragraphs.extend(["三、现有功能与原逻辑（As-Is）", ""])
-        paragraphs.append((existing_logic.get("summary") or "")[:2600])
-        if existing_logic.get("matches"):
-            paragraphs.extend([
-                "", "相关已有功能：" + "；".join(
-                    intelligence.describe_existing_feature_match(match)
-                    for match in existing_logic["matches"][:8]
-                ),
-            ])
-        paragraphs.extend(["", "四、需求范围（To-Be）", ""])
-        if requirements:
-            for requirement in requirements:
-                detail = self.get_requirement_detail(requirement["id"])
-                paragraphs.append(f"{requirement['id'].upper()} {requirement['title']}")
-                if detail.get("summary"):
-                    paragraphs.append(detail["summary"])
-                if detail.get("points"):
-                    paragraphs.append("需求要点：")
-                    for index, point in enumerate(detail["points"], 1):
-                        paragraphs.append(
-                            f"{index}. {point.get('title', '')}" + (f"：{point['detail']}" if point.get("detail") else "")
-                        )
-                if detail.get("designLogic"):
-                    paragraphs.extend(["设计逻辑：", detail["designLogic"]])
-                if detail.get("designFlows"):
-                    paragraphs.extend([
-                        "关键流程：",
-                        "\n".join(f"{index}. {flow}" for index, flow in enumerate(detail["designFlows"], 1)),
-                    ])
-                paragraphs.append("")
-        else:
-            paragraphs.extend(["当前版本尚未关联需求。", ""])
-        paragraphs.extend([
-            "五、业务规则与边界",
-            "按当前版本需求与设计约束执行业务规则；复用、改造、新增边界以现有功能与原逻辑对照为准，未确认事项需在评审中明确。", "",
-            "六、验收标准", "覆盖当前版本全部需求点与关键流程，并通过人工评审。",
-        ])
+        generation = delivery_spec.build_generation_context(self.db, project_id, context["versionId"])
+        content = delivery_spec.build_local_brp_draft(generation)
         return self._upsert_generated_document(project_id, {
-            "type": "BRP", "title": f"版本 {version['label']} BRP", "content": "\n".join(paragraphs),
+            "type": "BRP", "title": f"版本 {context['versionLabel']} BRP", "content": content,
             "status": "草稿", "versionId": context["versionId"], "businessUnitId": context["businessUnitId"],
             "uniqueByTitle": False,
         })
@@ -2643,7 +2866,39 @@ class WorkbenchDomainMixin:
             "status": "草稿", "versionId": version_id, "uniqueByTitle": False,
         })
 
+    def _generate_template_prd(self, project_id, version_id):
+        existing = self.get_prd(project_id, version_id)
+        if existing:
+            self._record_prd_revision(project_id, version_id, "before-update")
+        version = self.db.execute(
+            "SELECT * FROM versions WHERE id = ? AND project_id = ?", (version_id, project_id)
+        ).fetchone()
+        if not version:
+            raise ValueError("版本不存在")
+        if not self._get_brp(project_id, version_id):
+            self.generate_brp(project_id, version_id)
+        generation = delivery_spec.build_generation_context(self.db, project_id, version_id)
+        draft = delivery_spec.build_local_prd_draft(self.db, generation)
+        sections_json = _json_compact(draft.get("sections") or [])
+        if existing:
+            self.db.execute(
+                "UPDATE prd_documents SET updated_at = ?, sections_json = ? WHERE id = ?",
+                ("刚刚", sections_json, existing["id"]),
+            )
+        else:
+            self.db.execute(
+                "INSERT INTO prd_documents (id, project_id, version_id, title, version, updated_at, sections_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"prd-{version_id}", project_id, version_id, f"版本 {version['label']} PRD", "v0.1", "刚刚", sections_json, iso_now()),
+            )
+        self._record_prd_revision(project_id, version_id, "template:standard")
+        self._sync_prd_document(project_id, version_id)
+        self.db.commit()
+        return self.get_prd(project_id, version_id)
+
     def generate_prd(self, project_id, version_id, template="standard"):
+        if template == "standard":
+            return self._generate_template_prd(project_id, version_id)
         existing = self.get_prd(project_id, version_id)
         if existing:
             self._record_prd_revision(project_id, version_id, "before-update")
@@ -3219,12 +3474,9 @@ class WorkbenchDomainMixin:
             version = next((item for item in versions if item.get("label") == detail.get("versionLabel")), None)
         if not version:
             raise ValueError("需求所属版本不存在")
-        repositories = [
-            item for item in self.code_repositories_list(detail.get("projectId"))
-            if item.get("enabled") and item.get("index")
-        ]
         scoped_repositories = [
-            item for item in repositories if self._repository_applies_to_unit(item, version.get("businessUnitId"))
+            item for item in self._repository_views(detail.get("projectId"), version.get("businessUnitId"))
+            if item.get("enabled") and item.get("index")
         ]
         aggregated = intelligence.aggregate_design_profile(scoped_repositories)
         requirement_text = " ".join([
@@ -3259,8 +3511,13 @@ class WorkbenchDomainMixin:
                 screens = prototype_generator.generate_requirement_screens(version_details[0], True)
         if not screens:
             screens = prototype_generator.generate_requirement_screens(detail, True)
+        project_row = self.db.execute(
+            "SELECT name FROM projects WHERE id = ?", (detail.get("projectId"),)
+        ).fetchone()
         approval_detail = {
             **detail, "title": f"{version['label']} 版本原型",
+            "projectName": (project_row["name"] if project_row else "") or "",
+            "versionLabel": version["label"],
             "summary": ("、".join(item.get("title") or "" for item in version_details))[:300] or detail.get("summary") or "",
             "designLogic": ("；".join(item.get("designLogic") for item in version_details if item.get("designLogic")))[:1000],
             "designFlows": [flow for item in version_details for flow in item.get("designFlows") or []],

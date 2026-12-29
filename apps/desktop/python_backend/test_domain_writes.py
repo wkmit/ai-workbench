@@ -13,7 +13,7 @@ SCHEMA = """
 CREATE TABLE projects(id TEXT PRIMARY KEY);
 CREATE TABLE board_cards(id TEXT, project_id TEXT, column_id TEXT, title TEXT, tag TEXT, owner TEXT, note TEXT, position INT);
 CREATE TABLE project_environments(id TEXT, project_id TEXT, name TEXT, kind TEXT, base_url TEXT, is_current INT, created_at TEXT, updated_at TEXT);
-CREATE TABLE vault_entries(id TEXT, project_id TEXT, environment_id TEXT, site TEXT, url TEXT, username TEXT, password_encrypted TEXT, note TEXT, strength TEXT, password_updated_at TEXT, allow_reveal INT, allow_copy INT, allow_auto_fill INT, allowed_domains_json TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE vault_entries(id TEXT, project_id TEXT, environment_id TEXT, type TEXT NOT NULL DEFAULT 'website', site TEXT, url TEXT, username TEXT, password_encrypted TEXT, note TEXT, strength TEXT, password_updated_at TEXT, allow_reveal INT, allow_copy INT, allow_auto_fill INT, allowed_domains_json TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE vault_audit(id TEXT, project_id TEXT, entry_id TEXT, action TEXT, detail TEXT, created_at TEXT);
 CREATE TABLE skills(id TEXT, project_id TEXT, name TEXT, description TEXT, instructions TEXT, enabled INT, created_at TEXT, updated_at TEXT);
 CREATE TABLE workflows(id TEXT, project_id TEXT, name TEXT, description TEXT, steps_json TEXT, enabled INT, trigger_type TEXT, trigger_time TEXT, last_run_at TEXT, created_at TEXT, updated_at TEXT);
@@ -62,6 +62,24 @@ class DomainWriteTests(unittest.TestCase):
         self.assertEqual(restored["type"], "workflow")
         self.store.delete_skill(skill["id"])
         self.store.delete_workflow(workflow["id"])
+
+    def test_vault_entry_type_and_fill_candidate_filter(self):
+        env = self.store.create_environment("p1", {"name": "测试环境", "kind": "", "baseUrl": ""})
+        entry = self.store.create_vault_entry("p1", {
+            "environmentId": env["id"], "type": "mysql", "site": "数据库", "url": "https://db.example.com",
+            "username": "root", "passwordEncrypted": "ENC", "note": "", "strength": "强",
+            "allowAutoFill": True, "allowedDomains": ["db.example.com"],
+        })
+        self.assertEqual(entry["type"], "mysql")
+        self.assertEqual(self.store.vault_fill_candidates("p1", "https://db.example.com"), [])
+        updated = self.store.update_vault_entry(entry["id"], {"type": "website"})
+        self.assertEqual(updated["type"], "website")
+        self.assertEqual(len(self.store.vault_fill_candidates("p1", "https://db.example.com")), 1)
+        with self.assertRaisesRegex(ValueError, "不支持的凭据类型"):
+            self.store.create_vault_entry("p1", {
+                "environmentId": env["id"], "type": "unknown", "site": "站点", "url": "https://x.example.com",
+                "username": "u", "passwordEncrypted": "ENC", "note": "", "strength": "强",
+            })
 
 
 if __name__ == "__main__":

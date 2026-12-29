@@ -136,6 +136,7 @@ def execute_workbench_tool(store, name, args=None, context=None):
             "codeRepositories": [{
                 "id": item["id"], "name": item.get("name"), "module": item.get("module"),
                 "businessUnitIds": item.get("businessUnitIds") or [],
+                "bindings": item.get("bindings") or [],
                 "indexed": bool(item.get("index")),
                 **({"framework": item["index"].get("framework")} if (item.get("index") or {}).get("framework") else {}),
                 **({"uiLibrary": item["index"].get("uiLibrary")} if (item.get("index") or {}).get("uiLibrary") else {}),

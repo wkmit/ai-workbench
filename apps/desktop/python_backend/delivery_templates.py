@@ -33,6 +33,17 @@ import xml.etree.ElementTree as ElementTree
 from functools import cmp_to_key
 from typing import Any, Mapping
 
+try:  # imported as a package module
+    from .delivery_default_template import (
+        DEFAULT_DELIVERY_TEMPLATE_ID,
+        build_default_delivery_template,
+    )
+except ImportError:  # imported as a top-level module (sidecar layout)
+    from delivery_default_template import (
+        DEFAULT_DELIVERY_TEMPLATE_ID,
+        build_default_delivery_template,
+    )
+
 __all__ = [
     "accept_delivery_template_optimization",
     "activate_delivery_template",
@@ -479,35 +490,53 @@ def _save_templates(db: sqlite3.Connection, project_id: str, templates: list[Tem
 
 
 def list_delivery_templates(db: sqlite3.Connection, project_id: str) -> list[Template]:
-    """Read a project's templates, filling in legacy ``required`` flags."""
+    """Read a project's templates, filling in legacy ``required`` flags.
+
+    When the project has no active PRD template yet, the single system-created
+    template is returned as active (and inherited by BRP), so generation and
+    structure checks follow the initialized format.  A user-uploaded template
+    can be activated to replace it; the built-in template is then archived and
+    remains selectable as a previous version.
+    """
     try:
         raw = _get_setting(db, _library_key(project_id))
         parsed: Any = (
             json.loads(raw, parse_constant=_reject_json_constant) if raw else []
         )
         if not isinstance(parsed, list):
-            return []
+            parsed = []
         templates: list[Template] = []
-        for template in parsed:
-            if not isinstance(template, dict):
-                raise TypeError("delivery template must be an object")
-            raw_sections = template.get("sections") or []
-            if not isinstance(raw_sections, list):
-                raise TypeError("delivery template sections must be an array")
-            sections: list[TemplateSection] = []
-            for section in raw_sections:
-                if not isinstance(section, dict):
-                    raise TypeError("delivery template section must be an object")
-                item = dict(section)
-                if "required" not in section:
-                    item["required"] = not is_optional_template_heading(section.get("title"))
-                sections.append(item)
-            item = dict(template)
-            item["sections"] = sections
-            templates.append(item)
-        return templates
+        if isinstance(parsed, list):
+            for template in parsed:
+                if not isinstance(template, dict):
+                    raise TypeError("delivery template must be an object")
+                raw_sections = template.get("sections") or []
+                if not isinstance(raw_sections, list):
+                    raise TypeError("delivery template sections must be an array")
+                sections: list[TemplateSection] = []
+                for section in raw_sections:
+                    if not isinstance(section, dict):
+                        raise TypeError("delivery template section must be an object")
+                    item = dict(section)
+                    if "required" not in section:
+                        item["required"] = not is_optional_template_heading(section.get("title"))
+                    sections.append(item)
+                item = dict(template)
+                item["sections"] = sections
+                templates.append(item)
     except Exception:
-        return []
+        templates = []
+    if not any(
+        isinstance(item, dict) and item.get("id") == DEFAULT_DELIVERY_TEMPLATE_ID
+        for item in templates
+    ) and not any(
+        isinstance(item, dict)
+        and item.get("kind") == "prd"
+        and item.get("status") == "active"
+        for item in templates
+    ):
+        templates.append(build_default_delivery_template())
+    return templates
 
 
 def _to_js_number(value: Any) -> float:

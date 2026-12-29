@@ -336,24 +336,43 @@ export interface MemoryEvolutionRun {
 
 export interface CodeRepository {
   id: string
+  /** 兼容字段：仓库首次配置时的项目；仓库本身为工作空间级共享实体。 */
   projectId: string
   name: string
   path: string
   sourceType: 'local' | 'remote'
   remoteUrl: string
-  /** 首个关联业务单元，保留用于兼容旧调用；完整关联范围见 businessUnitIds。 */
+  /** 绑定到当前项目的首个业务单元，仅用于兼容旧调用；完整绑定见 bindings。 */
   businessUnitId: string | null
-  /** 关联的业务单元，可多个；为空表示全项目可用。 */
+  /** 绑定到当前项目的业务单元（兼容字段，完整绑定见 bindings）。 */
   businessUnitIds: string[]
   /** 模块 / 用途，例如 前端、后端、App 端、订单模块。 */
   module: string
+  /** 绑定到当前项目的首个分支（兼容字段，完整绑定见 bindings）。 */
   branch: string
   description: string
   enabled: boolean
   lastIndexedAt: string
   index?: CodeIndexSummary
+  /** 工作空间级共享仓库的全部「项目 + 业务单元 + 分支 + 提交/索引」绑定。 */
+  bindings: CodeRepositoryBinding[]
   createdAt: string
   updatedAt: string
+}
+
+export interface CodeRepositoryBinding {
+  projectId: string
+  businessUnitId: string
+  branch: string
+  commit: string
+  index?: CodeIndexSummary
+  lastIndexedAt: string
+}
+
+export interface CodeRepositoryBindingInput {
+  projectId: string
+  businessUnitId: string
+  branch: string
 }
 
 export interface CodeRepositoryInput {
@@ -361,10 +380,13 @@ export interface CodeRepositoryInput {
   path?: string
   sourceType?: 'local' | 'remote'
   remoteUrl?: string
+  /** 兼容字段：当前项目的业务单元；新调用优先使用 bindings。 */
   businessUnitId?: string | null
   businessUnitIds?: string[]
   module?: string
   branch?: string
+  /** 完整绑定集合：项目 + 业务单元 + 必填分支。 */
+  bindings?: CodeRepositoryBindingInput[]
   description?: string
 }
 
@@ -383,6 +405,13 @@ export interface CodeRepositoryUpdatePreview {
   repositoryName: string
   unitName: string
   branch: string
+  branches?: Array<{
+    projectId: string
+    businessUnitId: string
+    unitName: string
+    branch: string
+    commit: string
+  }>
   hasExistingMemory: boolean
   changed: boolean
   changes: CodeMemoryChange[]
@@ -945,10 +974,43 @@ export interface ProjectEnvironment {
   isCurrent: boolean
 }
 
+export const VAULT_ENTRY_TYPES = [
+  'website',
+  'mysql',
+  'postgresql',
+  'sqlserver',
+  'oracle',
+  'mongodb',
+  'redis',
+  'ssh',
+  'other'
+] as const
+
+export type VaultEntryType = (typeof VAULT_ENTRY_TYPES)[number]
+
+export const VAULT_ENTRY_TYPE_LABELS: Record<VaultEntryType, string> = {
+  website: '网站',
+  mysql: 'MySQL',
+  postgresql: 'PostgreSQL',
+  sqlserver: 'SQL Server',
+  oracle: 'Oracle',
+  mongodb: 'MongoDB',
+  redis: 'Redis',
+  ssh: 'SSH',
+  other: '其他'
+}
+
+/** Legacy rows (before the type column existed) and unknown values fall back to website. */
+export function normalizeVaultEntryType(value: unknown): VaultEntryType {
+  const text = String(value ?? '').trim().toLowerCase()
+  return (VAULT_ENTRY_TYPES as readonly string[]).includes(text) ? (text as VaultEntryType) : 'website'
+}
+
 export interface VaultEntry {
   id: string
   projectId: string
   environmentId: string
+  type: VaultEntryType
   site: string
   url: string
   username: string
@@ -984,6 +1046,13 @@ export interface VaultFillStatus {
   token: string
   url: string
   extensionPath: string
+}
+
+export interface VaultOpenResult {
+  opened: boolean
+  autoFill: boolean
+  reason?: 'auto-fill-disabled' | 'fill-service-stopped' | 'fill-intent-failed' | 'intent-prepared'
+  url: string
 }
 
 export interface BootstrapData {
@@ -1242,6 +1311,13 @@ export interface DocumentExportResult {
 
 export type DeliveryTemplateKind = 'brp' | 'prd'
 
+export interface DeliveryTemplateOutlineItem {
+  level: number
+  title: string
+  required?: boolean
+  label?: string
+}
+
 export interface DeliveryTemplateSection {
   title: string
   normalized: string
@@ -1266,8 +1342,9 @@ export interface DeliveryTemplate {
   version: number
   status: 'candidate' | 'active' | 'archived'
   sourceFileName: string
-  sourceFormat: 'docx' | 'md'
+  sourceFormat: 'docx' | 'md' | 'builtin'
   sections: DeliveryTemplateSection[]
+  outline?: DeliveryTemplateOutlineItem[]
   tableHeaders: string[][]
   terminology: string[]
   styleRefPath: string

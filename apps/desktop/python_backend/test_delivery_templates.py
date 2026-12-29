@@ -474,9 +474,10 @@ class DeliveryTemplateTests(unittest.TestCase):
     # -- import / activate ----------------------------------------------
 
     def test_import_and_activate_contract(self) -> None:
-        self.assertEqual(
-            dt.list_delivery_template_library(self.db, "p1"), {"brp": [], "prd": []}
-        )
+        initial = dt.list_delivery_template_library(self.db, "p1")
+        self.assertEqual(initial["brp"], [])
+        self.assertEqual([item["id"] for item in initial["prd"]], [dt.DEFAULT_DELIVERY_TEMPLATE_ID])
+        self.assertEqual(initial["prd"][0]["status"], "active")
         template = self._import(SAMPLE_MARKDOWN)
         self.assertEqual(list(template), TEMPLATE_KEYS)
         self.assertRegex(template["id"], r"^doctpl_[0-9a-f-]{36}$")
@@ -498,13 +499,20 @@ class DeliveryTemplateTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(saved_path))
         with open(saved_path, "rb") as handle:
             self.assertEqual(handle.read(), SAMPLE_MARKDOWN.encode("utf-8"))
-        self.assertIsNone(dt.get_active_delivery_template(self.db, "p1", "prd"))
+        self.assertEqual(
+            dt.get_active_delivery_template(self.db, "p1", "prd")["id"],
+            dt.DEFAULT_DELIVERY_TEMPLATE_ID,
+        )
         self.assertEqual(
             dt.list_delivery_template_library(self.db, "p1")["prd"][0]["id"],
+            dt.DEFAULT_DELIVERY_TEMPLATE_ID,
+        )
+        self.assertIn(
             template["id"],
+            [item["id"] for item in dt.list_delivery_template_library(self.db, "p1")["prd"]],
         )
         # The write was committed and is visible from a second connection.
-        self.assertEqual(self._persisted_templates()[0]["id"], template["id"])
+        self.assertIn(template["id"], [item["id"] for item in self._persisted_templates()])
 
         activated = dt.activate_delivery_template(self.db, "p1", template["id"])
         self.assertEqual(activated["status"], "active")
@@ -515,6 +523,10 @@ class DeliveryTemplateTests(unittest.TestCase):
         library = dt.list_delivery_template_library(self.db, "p1")
         self.assertEqual(len([item for item in library["prd"] if item["status"] == "active"]), 1)
         self.assertEqual(library["prd"][0]["id"], template["id"])
+        self.assertEqual(
+            next(item for item in library["prd"] if item["id"] == dt.DEFAULT_DELIVERY_TEMPLATE_ID)["status"],
+            "archived",
+        )
 
         txt = self._import(BRP_TEMPLATE_MARKDOWN, kind="brp", filename="notes.txt")
         self.assertEqual(txt["kind"], "brp")
@@ -580,9 +592,9 @@ class DeliveryTemplateTests(unittest.TestCase):
             "p1",
             {"kind": "prd", "fileName": "a.md", "base64": oversized},
         )
-        self.assertEqual(
-            dt.list_delivery_template_library(self.db, "p1"), {"brp": [], "prd": []}
-        )
+        library = dt.list_delivery_template_library(self.db, "p1")
+        self.assertEqual(library["brp"], [])
+        self.assertEqual([item["id"] for item in library["prd"]], [dt.DEFAULT_DELIVERY_TEMPLATE_ID])
         template_dir = os.path.join(self.root, ".workbench", "delivery-templates")
         self.assertFalse(os.path.exists(template_dir) and os.listdir(template_dir))
 
@@ -671,7 +683,7 @@ class DeliveryTemplateTests(unittest.TestCase):
 
         # The proposal is only a suggestion: the active template is unchanged.
         library = dt.list_delivery_template_library(self.db, "p1")
-        self.assertEqual(len(library["prd"]), 1)
+        self.assertEqual(len(library["prd"]), 2)
         active = library["prd"][0]
         self.assertEqual(active["version"], 1)
         self.assertEqual(active["status"], "active")
@@ -706,7 +718,7 @@ class DeliveryTemplateTests(unittest.TestCase):
         library = dt.list_delivery_template_library(self.db, "p1")
         self.assertEqual(
             [item["id"] for item in library["prd"]],
-            [next_template["id"], template["id"]],
+            [next_template["id"], template["id"], dt.DEFAULT_DELIVERY_TEMPLATE_ID],
         )
         self.assertEqual(library["prd"][0]["status"], "active")
         self.assertEqual(library["prd"][1]["status"], "archived")
@@ -719,10 +731,15 @@ class DeliveryTemplateTests(unittest.TestCase):
         # accepted version is appended; list_delivery_template_library() sorts.
         self.assertEqual(
             [(item["id"], item["status"]) for item in persisted],
-            [(template["id"], "archived"), (next_template["id"], "active")],
+            [
+                (dt.DEFAULT_DELIVERY_TEMPLATE_ID, "archived"),
+                (template["id"], "archived"),
+                (next_template["id"], "active"),
+            ],
         )
         self.assertEqual(len(persisted[0]["sections"]), 4)
-        self.assertEqual(len(persisted[1]["sections"]), 5)
+        self.assertEqual(len(persisted[1]["sections"]), 4)
+        self.assertEqual(len(persisted[2]["sections"]), 5)
 
     def test_propose_without_extras_and_dismiss_optimization(self) -> None:
         template = self._import(SAMPLE_MARKDOWN)
@@ -735,7 +752,7 @@ class DeliveryTemplateTests(unittest.TestCase):
         self.assertIsNone(proposed["optimization"])
         self.assertGreater(proposed["updatedAt"], template["updatedAt"])
         library = dt.list_delivery_template_library(self.db, "p1")
-        self.assertEqual(len(library["prd"]), 1)
+        self.assertEqual(len(library["prd"]), 2)
         self.assertEqual(library["prd"][0]["version"], 1)
 
         self._insert_prd(
@@ -756,7 +773,7 @@ class DeliveryTemplateTests(unittest.TestCase):
         self.assertEqual(dismissed["version"], 1)
         self.assertGreater(dismissed["updatedAt"], proposed["updatedAt"])
         library = dt.list_delivery_template_library(self.db, "p1")
-        self.assertEqual(len(library["prd"]), 1)
+        self.assertEqual(len(library["prd"]), 2)
         self.assertIsNone(library["prd"][0]["optimization"])
         self.assertEqual(library["prd"][0]["updatedAt"], dismissed["updatedAt"])
 
@@ -847,7 +864,8 @@ class DeliveryTemplateTests(unittest.TestCase):
         self.assertIsNotNone(by_id[first["id"]]["optimization"])
         self.assertEqual(by_id[second["id"]]["status"], "active")
         self.assertEqual(
-            [item["id"] for item in library["prd"]], [second["id"], first["id"]]
+            [item["id"] for item in library["prd"]],
+            [second["id"], first["id"], dt.DEFAULT_DELIVERY_TEMPLATE_ID],
         )
 
         brp = self._import(BRP_TEMPLATE_MARKDOWN, kind="brp", filename="brp.md")
@@ -1108,8 +1126,8 @@ class DeliveryTemplateTests(unittest.TestCase):
             )
             self.db.commit()
             self.assertEqual(
-                dt.list_delivery_template_library(self.db, "p1"),
-                {"brp": [], "prd": []},
+                [item["id"] for item in dt.list_delivery_template_library(self.db, "p1")["prd"]],
+                [dt.DEFAULT_DELIVERY_TEMPLATE_ID],
             )
 
     # -- version selection ----------------------------------------------

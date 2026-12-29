@@ -206,14 +206,14 @@ describe('document export', () => {
       const context = buildGenerationContext(db, projectId, versionId)
       db.saveBrp(projectId, versionId, { title: '版本 v0.1 BRP', content: buildLocalBrpDraft(context) })
       const brp = buildExportContent(db, projectId, versionId, 'brp')
-      expect(brp.markdown).toContain('[1. 背景与问题](#1-背景与问题)')
+      expect(brp.markdown).toContain('[一、适用范围](#一适用范围)')
       const confirmedExport = buildExportContent(db, projectId, versionId, 'brp', [], '已确认基线')
       expect(confirmedExport.status).toBe('已确认基线')
       expect(confirmedExport.markdown).toContain('状态：已确认基线')
       expect(confirmedExport.markdown).not.toContain('工作台导出草稿')
       const html = renderExportHtml(brp)
-      expect(html).toContain('id="doc-1-背景与问题"')
-      expect(html).toContain('href="#doc-1-背景与问题"')
+      expect(html).toContain('id="doc-一适用范围"')
+      expect(html).toContain('href="#doc-一适用范围"')
       expect(html).toContain('版本级业务需求基线')
       expect(html).not.toContain('<script')
 
@@ -225,14 +225,14 @@ describe('document export', () => {
       const zip = new AdmZip(docx)
       const xml = zip.readAsText('word/document.xml')
       expect(xml).toContain('交付中心试点项目')
-      expect(xml).toContain('背景与问题')
+      expect(xml).toContain('适用范围')
       expect(xml).toContain('TOC')
       expect(zip.getEntry('word/styles.xml')).toBeTruthy()
 
       const pd = buildLocalPrdDraft(db, context)
       db.savePrd(projectId, versionId, pd)
       const prd = buildExportContent(db, projectId, versionId, 'prd')
-      expect(prd.markdown).toContain('## 5. 功能需求')
+      expect(prd.markdown).toContain('## 四、需求实现')
       expect(prd.markdown).toContain('**目录**')
       expect(validatePrd(db, projectId, version, db.listRequirements(projectId)).some((item) => item.severity === 'block')).toBe(true)
     } finally {
@@ -254,16 +254,17 @@ describe('structured delivery fields', () => {
 })
 
 describe('version-change rules: optional skeleton sections', () => {
-  it('allows BRP/PRD without background, goals, scope, roles, flows, permissions, data or non-functional sections', () => {
+  it('follows the initialized template chapters and still allows optional sub-sections to be omitted', () => {
     const { db, projectId, versionId, requirementId } = setup()
     try {
       const context = buildGenerationContext(db, projectId, versionId)
       const brp = [
-        '# 版本 v0.1 变更 BRP', '',
-        '## 本次变更需求与影响', '',
-        '本版本仅调整批记录检索与受控导出。批记录检索：按批号查看。受控导出：导出前审批并带水印。来源：[来源: REQ:' + requirementId + ']', '',
-        '## 业务规则与例外', '', '只读检索，导出必须审批；不涉及角色权限、场景与数据接口变更。', '',
-        '## 验收口径', '', '命中记录可查看；受控导出经审批后成功并保留审计。'
+        '# 版本 v0.1 BRP', '',
+        '## 一、适用范围', '', '适用于批记录检索与受控导出。', '',
+        '## 二、业务背景', '', '审核前需要快速定位批记录，导出前必须审批。来源：[来源: REQ:' + requirementId + ']', '',
+        '## 三、限制条件', '', '只读检索，导出必须审批，不改变批记录原文。', '',
+        '## 四、需求实现', '', '### 2. 功能性需求', '',
+        '批记录检索与受控导出：批记录检索按批号查询；受控导出必须审批，结果带水印并留痕；命中记录可查看，导出经审批后成功并保留审计。'
       ].join('\n')
       expect(preflightBrpDraft(context, brp)).toEqual([])
       db.saveBrp(projectId, versionId, { title: '版本 v0.1 BRP', content: brp })
@@ -272,19 +273,14 @@ describe('version-change rules: optional skeleton sections', () => {
       expect(brpIssues.some((item) => item.id.startsWith('brp-missing'))).toBe(false)
       expect(brpIssues.some((item) => item.severity === 'block')).toBe(false)
 
+      const prdBody = '批记录检索与受控导出：批记录检索按批号查询；受控导出必须审批，结果带水印并留痕；命中记录可查看，导出经审批后成功并保留审计。只读检索不得修改原文；未审批导出应给出明确提示并保留可重试状态；导出成功后保留操作审计记录。来源：[来源: REQ:' + requirementId + ']'
       const prd = {
         title: '版本 v0.1 PRD', version: 'v1.0',
         sections: [
-          { id: 's1', title: '1. 版本目标与范围', body: '' },
-          { id: 's2', title: '2. 业务背景与 BRP 承接', body: '' },
-          { id: 's3', title: '3. 角色与权限', body: '' },
-          { id: 's4', title: '4. 业务流程与用户旅程', body: '' },
-          { id: 's5', title: '5. 本期变更与功能需求', body: '批记录检索与受控导出：批记录检索按批号查询；受控导出必须审批，结果带水印并留痕。来源：[来源: REQ:' + requirementId + ']' },
-          { id: 's6', title: '6. 业务规则与异常处理', body: '检索只读；导出未审批则提示，审批完成后可重试导出。' },
-          { id: 's7', title: '7. 数据与接口', body: '' },
-          { id: 's8', title: '8. 非功能需求', body: '' },
-          { id: 's9', title: '9. 验收标准', body: '能够按批号检索；未经审批不可导出；审批通过后导出成功并保留记录。' },
-          { id: 's10', title: '10. 依赖、风险与发布', body: '' }
+          { id: 's1', title: '一、适用范围', body: '' },
+          { id: 's2', title: '二、业务背景', body: '' },
+          { id: 's3', title: '三、限制条件', body: '' },
+          { id: 's4', title: '四、需求实现', body: '### 2. 功能性需求\n\n' + prdBody }
         ]
       }
       const errors = preflightPrdDraft(context, prd)

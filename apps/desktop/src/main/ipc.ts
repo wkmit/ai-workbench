@@ -1,4 +1,4 @@
-import { BrowserWindow, app, clipboard, dialog, ipcMain, type OpenDialogOptions } from 'electron'
+import { BrowserWindow, app, clipboard, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import AdmZip from 'adm-zip'
 import { autoUpdater } from 'electron-updater'
 import { randomUUID } from 'node:crypto'
@@ -32,7 +32,8 @@ import type {
   PausedTurnRecord,
   PausedTurnState,
   PrdScreenshot,
-  SendMessageResult
+  SendMessageResult,
+  VaultOpenResult
 } from '../shared/types'
 import type { runAgent } from './legacy/agent'
 import type { runWorkflow } from './legacy/workflowRunner'
@@ -155,7 +156,7 @@ export function registerIpc(manager: WorkspaceManager): void {
   })
   const vaultFillServer = new VaultFillServer(manager)
   const activeControllers = new Map<string, AbortController>()
-  const pendingRepositoryUpdates = new Map<string, { branch: string; index: Awaited<ReturnType<typeof scanCodeRepository>> }>()
+  const pendingRepositoryUpdates = new Map<string, { branches: Array<{ branch: string; commit: string; index: Awaited<ReturnType<typeof scanCodeRepository>> }> }>()
   const assertStringArg = (value: unknown, name: string, max = 8192): void => {
     if (typeof value !== 'string' || !value.trim()) throw new Error(`参数 ${name} 必须是非空字符串`)
     if (value.length > max) throw new Error(`参数 ${name} 过长`)
@@ -331,11 +332,12 @@ export function registerIpc(manager: WorkspaceManager): void {
 
   const syncRepositoryWithPython = async (
     db: WorkspaceDatabase,
-    repository: CodeRepository
+    repository: CodeRepository,
+    branch?: string
   ): Promise<Awaited<ReturnType<typeof syncCodeRepository>>> => {
     const py = await pythonRequest<{ result?: Awaited<ReturnType<typeof syncCodeRepository>> }>(
       path.join(db.getWorkspacePath(), '.workbench', 'workbench.db'), 'sync_code_repository',
-      { repository, cachePath: path.join(db.getWorkspacePath(), '.workbench', 'code-repositories', repository.id) },
+      { repository, branch: branch ?? repository.branch, cachePath: path.join(db.getWorkspacePath(), '.workbench', 'code-repositories', repository.id) },
       300000
     )
     return requirePython(py?.result, '代码库同步')
@@ -344,11 +346,13 @@ export function registerIpc(manager: WorkspaceManager): void {
   const saveRepositoryIndexWithPython = async (
     db: WorkspaceDatabase,
     repositoryId: string,
-    index: Awaited<ReturnType<typeof scanCodeRepository>>
+    index: Awaited<ReturnType<typeof scanCodeRepository>>,
+    branch?: string,
+    commit?: string
   ): Promise<ReturnType<WorkspaceDatabase['saveCodeRepositoryIndex']>> => {
     const py = await pythonRequest<{ repository?: ReturnType<WorkspaceDatabase['saveCodeRepositoryIndex']> }>(
       path.join(db.getWorkspacePath(), '.workbench', 'workbench.db'), 'save_code_repository_index',
-      { repositoryId, index }, 30000
+      { repositoryId, index, branch, commit: commit || '' }, 30000
     )
     return requirePython(py?.repository, '代码库索引')
   }
@@ -638,6 +642,14 @@ export function registerIpc(manager: WorkspaceManager): void {
     )
     if (py?.versions) return py.versions
     throw new Error('Python 版本服务不可用')
+  })
+  ipcMain.handle('projects:businessUnits', async (_event, projectId: string) => {
+    const db = manager.getDb()
+    const py = await pythonRequest<{ businessUnits?: ReturnType<WorkspaceDatabase['listBusinessUnits']> }>(
+      path.join(db.getWorkspacePath(), '.workbench', 'workbench.db'), 'business_units_list', { projectId }, 15000
+    )
+    if (py?.businessUnits) return py.businessUnits
+    return db.listBusinessUnits(projectId)
   })
 
   ipcMain.handle('projects:export', async (event) => {
@@ -1921,15 +1933,15 @@ export function registerIpc(manager: WorkspaceManager): void {
     const projectId = db.getProject().id
     const errors: string[] = []
     for (const repository of db.listCodeRepositories(projectId).filter((item) => item.enabled)) {
-      try {
-        const synced = await syncRepositoryWithPython(db, repository)
-        if (synced.branch && synced.branch !== repository.branch) {
-          db.updateCodeRepository(repository.id, { branch: synced.branch })
+      const branches = Array.from(new Set(repository.bindings.map((binding) => binding.branch).filter(Boolean)))
+      for (const branch of branches) {
+        try {
+          const synced = await syncRepositoryWithPython(db, repository, branch)
+          const summary = await scanRepositoryWithPython(db, synced.path)
+          await saveRepositoryIndexWithPython(db, repository.id, summary, synced.branch || branch, synced.commit)
+        } catch (error) {
+          errors.push(`${repository.name} [${branch}]: ${error instanceof Error ? error.message : '索引失败'}`)
         }
-        const summary = await scanRepositoryWithPython(db, synced.path)
-        await saveRepositoryIndexWithPython(db, repository.id, summary)
-      } catch (error) {
-        errors.push(`${repository.name}: ${error instanceof Error ? error.message : '索引失败'}`)
       }
     }
     await refreshProjectMemorySafe(db, projectId)
@@ -1970,23 +1982,46 @@ export function registerIpc(manager: WorkspaceManager): void {
     )
     if (py?.preview) return py.preview
     const units = db.listBusinessUnits(projectId)
-    const unitName = repository.businessUnitIds.length
-      ? repository.businessUnitIds.map((unitId) => units.find((unit) => unit.id === unitId)?.name || '未知业务单元').join('、')
-      : '全项目'
-    const synced = await syncRepositoryWithPython(db, repository)
-    const index = await scanRepositoryWithPython(db, synced.path)
-    const nextRepository = { ...repository, branch: synced.branch || repository.branch, index }
-    const beforeParts = repositoryMemoryParts(repository, unitName)
-    const afterParts = repositoryMemoryParts(nextRepository, unitName)
-    const changes = diffRepositoryMemory(beforeParts, afterParts)
-    pendingRepositoryUpdates.set(repositoryId, { branch: nextRepository.branch, index })
+    const unitName = repository.bindings.length
+      ? repository.bindings.map((binding) => units.find((unit) => unit.id === binding.businessUnitId)?.name || '未知业务单元').join('、')
+      : '未关联业务单元'
+    const branches = Array.from(new Set(repository.bindings.map((binding) => binding.branch).filter(Boolean)))
+    const prepared: Array<{ branch: string; commit: string; index: Awaited<ReturnType<typeof scanCodeRepository>> }> = []
+    const changes: Array<{ label: string; before: string; after: string }> = []
+    let hasExistingMemory = false
+    for (const branch of branches) {
+      const synced = await syncRepositoryWithPython(db, repository, branch)
+      const index = await scanRepositoryWithPython(db, synced.path)
+      const effectiveBranch = synced.branch || branch
+      const beforeBinding = repository.bindings.find((binding) => binding.branch === effectiveBranch)
+      const beforeRepo: CodeRepository = {
+        ...repository,
+        branch: effectiveBranch,
+        businessUnitIds: beforeBinding ? [beforeBinding.businessUnitId] : [],
+        bindings: [],
+        ...(beforeBinding?.index ? { index: beforeBinding.index } : {})
+      }
+      if (!beforeBinding?.index) delete beforeRepo.index
+      const afterRepo: CodeRepository = { ...repository, branch: effectiveBranch, index, bindings: [] }
+      changes.push(...diffRepositoryMemory(repositoryMemoryParts(beforeRepo, unitName), repositoryMemoryParts(afterRepo, unitName)))
+      if (beforeBinding?.index) hasExistingMemory = true
+      prepared.push({ branch: effectiveBranch, commit: synced.commit, index })
+    }
+    pendingRepositoryUpdates.set(repositoryId, { branches: prepared })
     return {
       repositoryId,
       repositoryName: repository.name,
       unitName,
-      branch: nextRepository.branch,
-      hasExistingMemory: Boolean(repository.index),
-      changed: Boolean(repository.index) && changes.length > 0,
+      branch: branches.join('、'),
+      branches: repository.bindings.map((binding) => ({
+        projectId: binding.projectId,
+        businessUnitId: binding.businessUnitId,
+        unitName: units.find((unit) => unit.id === binding.businessUnitId)?.name || '未知业务单元',
+        branch: binding.branch,
+        commit: prepared.find((item) => item.branch === binding.branch)?.commit || ''
+      })),
+      hasExistingMemory,
+      changed: hasExistingMemory && changes.length > 0,
       changes
     }
   })
@@ -2011,13 +2046,17 @@ export function registerIpc(manager: WorkspaceManager): void {
     }
     let pending = pendingRepositoryUpdates.get(repositoryId)
     if (!pending) {
-      const synced = await syncRepositoryWithPython(db, repository)
-      pending = { branch: synced.branch || repository.branch, index: await scanRepositoryWithPython(db, synced.path) }
+      const branches = Array.from(new Set(repository.bindings.map((binding) => binding.branch).filter(Boolean)))
+      const prepared: Array<{ branch: string; commit: string; index: Awaited<ReturnType<typeof scanCodeRepository>> }> = []
+      for (const branch of branches) {
+        const synced = await syncRepositoryWithPython(db, repository, branch)
+        prepared.push({ branch: synced.branch || branch, commit: synced.commit, index: await scanRepositoryWithPython(db, synced.path) })
+      }
+      pending = { branches: prepared }
     }
-    if (pending.branch && pending.branch !== repository.branch) {
-      db.updateCodeRepository(repositoryId, { branch: pending.branch })
+    for (const item of pending.branches) {
+      await saveRepositoryIndexWithPython(db, repositoryId, item.index, item.branch, item.commit)
     }
-    await saveRepositoryIndexWithPython(db, repositoryId, pending.index)
     await refreshProjectMemorySafe(db, projectId)
     await refreshAllVersionMemoriesSafe(db, projectId)
     const doc = await refreshCodeUnderstandingWithPython(db, projectId)
@@ -2484,12 +2523,13 @@ export function registerIpc(manager: WorkspaceManager): void {
 
   ipcMain.handle(
     'vault:create',
-    async (_event, input: { environmentId: string; site: string; url: string; username: string; password: string; note: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }) => {
+    async (_event, input: { environmentId: string; type?: string; site: string; url: string; username: string; password: string; note: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }) => {
       if (!input.password?.trim()) throw new Error('密码不能为空')
       const db = manager.getDb()
       const projectId = db.getProject().id
       const input_ = {
         environmentId: input.environmentId,
+        type: input.type,
         site: input.site,
         url: input.url,
         username: input.username,
@@ -2511,7 +2551,7 @@ export function registerIpc(manager: WorkspaceManager): void {
 
   ipcMain.handle(
     'vault:update',
-    async (_event, id: string, input: { environmentId?: string; site?: string; url?: string; username?: string; password?: string; note?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }) => {
+    async (_event, id: string, input: { environmentId?: string; type?: string; site?: string; url?: string; username?: string; password?: string; note?: string; allowReveal?: boolean; allowCopy?: boolean; allowAutoFill?: boolean; allowedDomains?: string[] }) => {
       const { password, ...rest } = input
       const next = password?.trim()
         ? { ...rest, passwordEncrypted: encryptLocalSecret(password), strength: passwordStrength(password) }
@@ -2601,6 +2641,79 @@ export function registerIpc(manager: WorkspaceManager): void {
     )
     if (py?.status) return { ...py.status, extensionPath: py.status.extensionPath || extensionPath }
     return vaultFillServer.status()
+  })
+  ipcMain.handle('vault:openUrl', async (_event, id: string): Promise<VaultOpenResult> => {
+    const db = manager.getDb()
+    const projectId = db.getProject().id
+    const dbFile = path.join(db.getWorkspacePath(), '.workbench', 'workbench.db')
+    const pyEntries = await pythonRequest<{ vaultEntries?: ReturnType<WorkspaceDatabase['listVaultEntries']> }>(
+      dbFile, 'vault_entries_list', { projectId }, 15000
+    )
+    if (!pyEntries?.vaultEntries) throw new Error('Python 密码箱服务不可用')
+    const entry = pyEntries.vaultEntries.find((item) => item.id === id)
+    if (!entry) throw new Error('密码条目不存在')
+    if (entry.type !== 'website') throw new Error('仅网站类型凭据支持打开网址')
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(entry.url.trim())
+    } catch {
+      throw new Error('请先填写有效的网址')
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') throw new Error('仅支持 http/https 网址')
+    const targetUrl = parsedUrl.toString()
+    const recordAudit = async (detail: string): Promise<void> => {
+      const result = await pythonRequest<{ ok?: boolean }>(
+        dbFile, 'vault_record_audit', { projectId, entryId: id, action: '打开网址', detail }, 15000
+      )
+      if (!result?.ok) throw new Error('Python 密码箱审计服务不可用')
+    }
+    const detail = `${parsedUrl.hostname} · ${entry.site}`
+    if (!entry.allowAutoFill) {
+      await shell.openExternal(targetUrl)
+      await recordAudit(`${detail}（未开启自动填充）`)
+      return { opened: true, autoFill: false, reason: 'auto-fill-disabled', url: targetUrl }
+    }
+    const extensionPath = vaultFillServer.status().extensionPath
+    let pythonFillStatus: { running?: boolean } | undefined
+    try {
+      const statusResult = await pythonRequest<{ status?: { running?: boolean } }>(
+        dbFile, 'vault_fill_status', { extensionPath }, 15000
+      )
+      pythonFillStatus = statusResult?.status
+    } catch {
+      pythonFillStatus = undefined
+    }
+    const running = Boolean(pythonFillStatus?.running) || vaultFillServer.status().running
+    if (!running) {
+      await shell.openExternal(targetUrl)
+      await recordAudit(`${detail}（填充服务未启动）`)
+      return { opened: true, autoFill: false, reason: 'fill-service-stopped', url: targetUrl }
+    }
+    let prepared = false
+    try {
+      const intentResult = await pythonRequest<{ intent?: { token?: string } }>(
+        dbFile, 'vault_fill_prepare', { entryId: id, targetUrl }, 15000
+      )
+      if (intentResult?.intent?.token) prepared = true
+    } catch {
+      prepared = false
+    }
+    if (!prepared) {
+      try {
+        vaultFillServer.prepareIntent(id, targetUrl)
+        prepared = true
+      } catch {
+        prepared = false
+      }
+    }
+    if (!prepared) {
+      await shell.openExternal(targetUrl)
+      await recordAudit(`${detail}（自动填充未准备成功）`)
+      return { opened: true, autoFill: false, reason: 'fill-intent-failed', url: targetUrl }
+    }
+    await shell.openExternal(targetUrl)
+    await recordAudit(`${detail}（等待浏览器扩展自动填充）`)
+    return { opened: true, autoFill: true, reason: 'intent-prepared', url: targetUrl }
   })
   ipcMain.handle('vaultFill:start', async () => {
     if (!manager.getCurrent()) throw new Error('尚未打开工作空间')

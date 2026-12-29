@@ -763,8 +763,23 @@ describe('WorkspaceDatabase', () => {
       const summary = await scanCodeRepository(synced.path)
       expect(summary.framework).toBe('React')
       git(['branch', 'master'])
+      const head = git(['rev-parse', 'HEAD']).trim()
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: source,
+        encoding: 'utf8',
+        input: [
+          `create refs/remotes/origin/remote-only ${head}`,
+          `create refs/remotes/origin/HEAD ${head}`,
+          ...Array.from({ length: 105 }, (_, index) => `create refs/heads/bulk-${String(index).padStart(3, '0')} ${head}`)
+        ].join('\n') + '\n',
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
       const branches = await listRepositoryBranches('local', source)
       expect(branches).toEqual(expect.arrayContaining(['master', 'release/1.0']))
+      expect(branches).toEqual(expect.arrayContaining(['remote-only']))
+      expect(branches).not.toContain('HEAD')
+      expect(branches).not.toContain('origin')
+      expect(branches.length).toBeGreaterThanOrEqual(108)
       const localBranchRepo = db.createCodeRepository(project.id, {
         name: 'local-branch',
         sourceType: 'local',
@@ -786,7 +801,7 @@ describe('WorkspaceDatabase', () => {
     } finally {
       db.close()
     }
-  })
+  }, 30000)
 
   it('regenerates PRD sections while preserving screenshots and recording history', () => {
     const { db } = createTestWorkspace()

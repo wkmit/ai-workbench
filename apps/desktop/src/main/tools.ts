@@ -62,7 +62,7 @@ export const WORKBENCH_TOOLS: WorkbenchTool[] = [
         versions: db.listVersions(project.id).map((version) => ({ id: version.id, label: version.label, status: version.status, isCurrent: version.isCurrent })),
         requirements: db.listRequirements(project.id).map((item) => ({ id: item.id, title: item.title, version: item.versionLabel, priority: item.priority })),
         existingFunctionality: db.getExistingFunctionalitySnapshot(project.id).summary,
-        codeRepositories: db.listCodeRepositories(project.id).map((item) => ({ id: item.id, name: item.name, module: item.module, businessUnitIds: item.businessUnitIds, indexed: Boolean(item.index), framework: item.index?.framework, uiLibrary: item.index?.uiLibrary })),
+        codeRepositories: db.listCodeRepositories(project.id).map((item) => ({ id: item.id, name: item.name, module: item.module, businessUnitIds: item.businessUnitIds, bindings: item.bindings, indexed: Boolean(item.index), framework: item.index?.framework, uiLibrary: item.index?.uiLibrary })),
         documents: db.listDocuments(project.id).map((item) => ({ id: item.id, title: item.title, type: item.type, enabled: item.enabled })),
         skills: db.listSkills(project.id).map((item) => ({ id: item.id, name: item.name, enabled: item.enabled })),
         workflows: db.listWorkflows(project.id).map((item) => ({ id: item.id, name: item.name, enabled: item.enabled })),
